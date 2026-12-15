@@ -1,0 +1,79 @@
+name: Build PhoneBox Legacy (iOS 8.4.1 / armv7)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios/PhoneBoxLegacy/**"
+      - ".github/workflows/ios-legacy-armv7.yml"
+  pull_request:
+    paths:
+      - "ios/PhoneBoxLegacy/**"
+      - ".github/workflows/ios-legacy-armv7.yml"
+
+jobs:
+  build-armv7:
+    name: Build iOS 8.4.1 armv7 (.deb + .ipa + .app)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bash build-essential ca-certificates curl dpkg fakeroot \
+            git libtinfo5 lzma perl python3 rsync unzip xz-utils zip
+
+      - name: Install Theos and Linux iOS toolchain
+        env:
+          CI: "true"
+          THEOS: /home/runner/theos
+          THEOS_SWIFT_TOOLCHAIN: "n"
+        run: |
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+
+      - name: Install 32-bit armv7 iPhoneOS SDK (10.3 / 9.3)
+        env:
+          THEOS: /home/runner/theos
+        run: |
+          mkdir -p "$THEOS/sdks"
+          if [ ! -d "$THEOS/sdks/iPhoneOS10.3.sdk" ]; then
+            if curl -fSL -o /tmp/iPhoneOS10.3.sdk.tar.xz \
+              https://github.com/theos/sdks/releases/latest/download/iPhoneOS10.3.sdk.tar.xz; then
+              tar -xf /tmp/iPhoneOS10.3.sdk.tar.xz -C "$THEOS/sdks/"
+              rm -f /tmp/iPhoneOS10.3.sdk.tar.xz
+            else
+              echo "Fallback: cloning theos/sdks for iPhoneOS9.3.sdk / iPhoneOS10.3.sdk..."
+              git clone --depth=1 https://github.com/theos/sdks.git /tmp/theos-sdks
+              for sdk in iPhoneOS10.3.sdk iPhoneOS9.3.sdk; do
+                if [ -d "/tmp/theos-sdks/$sdk" ]; then
+                  cp -a "/tmp/theos-sdks/$sdk" "$THEOS/sdks/"
+                fi
+              done
+              rm -rf /tmp/theos-sdks
+            fi
+          fi
+          ls -la "$THEOS/sdks/"
+
+      - name: Build, sign (ldid), verify armv7 Mach-O, and package
+        env:
+          THEOS: /home/runner/theos
+        run: |
+          sed -i 's/\r$//' ios/PhoneBoxLegacy/build-packages.sh
+          chmod +x ios/PhoneBoxLegacy/build-packages.sh
+          ./ios/PhoneBoxLegacy/build-packages.sh
+
+      - name: Upload iOS 8.4.1 armv7 artifacts (.deb, .ipa, .app.zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: phonebox-legacy-ios8-armv7
+          path: |
+            ios/PhoneBoxLegacy/dist/PhoneBoxLegacy-iOS8-armv7.deb
+            ios/PhoneBoxLegacy/dist/PhoneBoxLegacy-iOS8-armv7.ipa
+            ios/PhoneBoxLegacy/dist/PhoneBoxLegacy-iOS8-armv7.app.zip
+          if-no-files-found: error
