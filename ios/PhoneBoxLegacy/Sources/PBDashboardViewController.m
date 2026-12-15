@@ -317,18 +317,8 @@
     self.offlineBanner.hidden = YES;
 
     [self buildFallbackLayout];
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(onDiscordActionCompleted)
-                                                 name:@"PBDiscordDidActNotification"
-                                               object:nil];
     [self.client startUSB];
     [self startPolling];
-}
-
-- (void)onDiscordActionCompleted {
-    if (self.needsDiscord) {
-        [self fetchDiscord];
-    }
 }
 
 - (void)applicationDidBecomeActive {
