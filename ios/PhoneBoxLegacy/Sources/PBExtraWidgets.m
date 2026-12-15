@@ -197,7 +197,7 @@
 
         _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _tableView.backgroundColor = [UIColor clearColor];
-        _tableView.separatorColor = theme.borderColor;
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
         _tableView.delegate = self;
         _tableView.rowHeight = 36.0f;
@@ -385,7 +385,101 @@
 
 @end
 
-#pragma mark - 3. PBControlDeckWidgetView (audio mixer, brightness, desktops, power, meeting, dev, spotify, radio, pads)
+#pragma mark - 2b. PBPowerControlsWidgetView (Hold-to-Confirm OLED Power Controls matching Screenshot 3)
+
+@interface PBPowerControlsWidgetView : PBWidgetCardView
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) PBHoldButton *sleepBtn;
+@property (nonatomic, strong) PBHoldButton *restartBtn;
+@property (nonatomic, strong) PBHoldButton *shutdownBtn;
+@property (nonatomic, assign) BOOL allowPower;
+@end
+
+@implementation PBPowerControlsWidgetView
+
+- (instancetype)initWithSpec:(NSDictionary *)spec pageId:(NSString *)pageId theme:(PBTheme *)theme client:(PBAgentClient *)client {
+    self = [super initWithSpec:spec pageId:pageId theme:theme client:client];
+    if (self) {
+        [self setHeaderTitle:@"LEISTUNGSSTEUERUNGEN" color:theme.mutedColor];
+
+        _scrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
+        _scrollView.showsVerticalScrollIndicator = NO;
+        [self addSubview:_scrollView];
+
+        __weak typeof(self) weakSelf = self;
+        _sleepBtn = [[PBHoldButton alloc] initWithFrame:CGRectZero];
+        _sleepBtn.title = @"Halten: Energiesparen";
+        _sleepBtn.subtitle = @"1 Sek. halten zum Ausführen";
+        _sleepBtn.fillTintColor = [theme.infoColor colorWithAlphaComponent:0.32f];
+        [_sleepBtn applyTheme:theme];
+        _sleepBtn.onHoldCompleted = ^{ [weakSelf executePowerOp:@"sleep" label:@"Energiesparen"]; };
+        [_scrollView addSubview:_sleepBtn];
+
+        _restartBtn = [[PBHoldButton alloc] initWithFrame:CGRectZero];
+        _restartBtn.title = @"Halten: Neu starten";
+        _restartBtn.subtitle = @"1 Sek. halten zum Ausführen";
+        _restartBtn.fillTintColor = [theme.warnColor colorWithAlphaComponent:0.32f];
+        [_restartBtn applyTheme:theme];
+        _restartBtn.onHoldCompleted = ^{ [weakSelf executePowerOp:@"restart" label:@"Neu starten"]; };
+        [_scrollView addSubview:_restartBtn];
+
+        _shutdownBtn = [[PBHoldButton alloc] initWithFrame:CGRectZero];
+        _shutdownBtn.title = @"Halten: Herunterfahren";
+        _shutdownBtn.subtitle = @"1 Sek. halten zum Ausführen";
+        _shutdownBtn.fillTintColor = [theme.errColor colorWithAlphaComponent:0.36f];
+        [_shutdownBtn applyTheme:theme];
+        _shutdownBtn.onHoldCompleted = ^{ [weakSelf executePowerOp:@"shutdown" label:@"Herunterfahren"]; };
+        [_scrollView addSubview:_shutdownBtn];
+    }
+    return self;
+}
+
+- (void)executePowerOp:(NSString *)op label:(NSString *)label {
+    NSString *armPath = [NSString stringWithFormat:@"/api/controls/command/power-arm?id=%@", PBPercentEncodeQueryValue(op)];
+    NSString *runPath = [NSString stringWithFormat:@"/api/controls/command/power?id=%@", PBPercentEncodeQueryValue(op)];
+    __weak typeof(self) weakSelf = self;
+    [self.client postJSON:armPath body:nil completion:^(NSInteger status, id json, NSError *err) {
+        if (status == 200) {
+            [weakSelf.client postJSON:runPath body:nil completion:^(NSInteger s2, id j2, NSError *e2) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (s2 == 200) [PBWidgetCardView postToast:[NSString stringWithFormat:@"PC: %@", label] isError:NO];
+                    else [PBWidgetCardView postToast:PBString(PBDict(j2)[@"error"], @"Energiesteuerung fehlgeschlagen") isError:YES];
+                });
+            }];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [PBWidgetCardView postToast:PBString(PBDict(json)[@"error"], @"Energiesteuerung in Desktop-Einstellungen aktivieren") isError:YES];
+            });
+        }
+    }];
+}
+
+- (void)updateWithSnapshot:(PBPanelSnapshot *)snapshot {
+    NSDictionary *ctrlCfg = PBDict(snapshot.config[@"controls"]);
+    BOOL allowed = PBBool(ctrlCfg[@"allowPower"], NO);
+    self.allowPower = allowed;
+    NSString *hint = allowed ? @"1 Sek. halten zum Ausführen" : @"Energiesteuerung in Desktop-Einstellungen aktivieren";
+    self.sleepBtn.subtitle = hint;
+    self.restartBtn.subtitle = hint;
+    self.shutdownBtn.subtitle = hint;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect b = [self contentBounds];
+    self.scrollView.frame = b;
+    CGFloat w = b.size.width;
+    CGFloat btnH = 62.0f;
+    CGFloat gap = 8.0f;
+    self.sleepBtn.frame = CGRectMake(0, 0, w, btnH);
+    self.restartBtn.frame = CGRectMake(0, btnH + gap, w, btnH);
+    self.shutdownBtn.frame = CGRectMake(0, (btnH + gap) * 2.0f, w, btnH);
+    self.scrollView.contentSize = CGSizeMake(w, btnH * 3.0f + gap * 2.0f + 4.0f);
+}
+
+@end
+
+#pragma mark - 3. PBControlDeckWidgetView (audio mixer, brightness, desktops, meeting, dev, spotify, radio, pads)
 
 @interface PBControlDeckWidgetView : PBWidgetCardView <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UITableView *tableView;
@@ -416,15 +510,14 @@
 - (instancetype)initWithSpec:(NSDictionary *)spec pageId:(NSString *)pageId theme:(PBTheme *)theme client:(PBAgentClient *)client {
     self = [super initWithSpec:spec pageId:pageId theme:theme client:client];
     if (self) {
-        self.headerLabel.text = [[self.widgetType stringByReplacingOccurrencesOfString:@"-" withString:@" "] uppercaseString];
+        [self setHeaderTitle:[self.widgetType stringByReplacingOccurrencesOfString:@"-" withString:@" "] color:theme.mutedColor];
 
         _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _tableView.backgroundColor = [UIColor clearColor];
-        _tableView.separatorColor = theme.borderColor;
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
         _tableView.delegate = self;
-        _tableView.rowHeight = 38.0f;
-        _tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
+        _tableView.rowHeight = 36.0f;
         [self addSubview:_tableView];
 
         _emptyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -1039,7 +1132,7 @@
         self.headerLabel.textColor = theme.infoColor;
         _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _tableView.backgroundColor = [UIColor clearColor];
-        _tableView.separatorColor = theme.borderColor;
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
         _tableView.delegate = self;
         _tableView.rowHeight = 38.0f;
@@ -1114,7 +1207,7 @@
         self.headerLabel.textColor = theme.infoColor;
         _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _tableView.backgroundColor = [UIColor clearColor];
-        _tableView.separatorColor = theme.borderColor;
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
         _tableView.delegate = self;
         _tableView.rowHeight = 38.0f;
@@ -1185,7 +1278,7 @@
         self.headerLabel.text = @"MQTT";
         _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _tableView.backgroundColor = [UIColor clearColor];
-        _tableView.separatorColor = theme.borderColor;
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
         _tableView.delegate = self;
         _tableView.rowHeight = 36.0f;
@@ -1248,7 +1341,7 @@
         self.headerLabel.text = @"CLIPBOARD";
         _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _tableView.backgroundColor = [UIColor clearColor];
-        _tableView.separatorColor = theme.borderColor;
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
         _tableView.delegate = self;
         _tableView.rowHeight = 36.0f;
@@ -1314,7 +1407,7 @@
         self.headerLabel.textColor = theme.infoColor;
         _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _tableView.backgroundColor = [UIColor clearColor];
-        _tableView.separatorColor = theme.borderColor;
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
         _tableView.delegate = self;
         _tableView.rowHeight = 38.0f;
@@ -1398,6 +1491,9 @@
                                  pageId:(NSString *)pageId
                                   theme:(PBTheme *)theme
                                  client:(PBAgentClient *)client {
+    if ([type isEqualToString:@"power-controls"]) {
+        return [[PBPowerControlsWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
+    }
     if ([type isEqualToString:@"trackpad"]) {
         return [[PBTrackpadWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }

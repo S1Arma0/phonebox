@@ -7,6 +7,178 @@
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
+/// Subtle OLED atmospheric radial sheen drawn once behind the Bento grid (#08080A + faint soft glows).
+@interface PBOledGlowView : UIView
+@property (nonatomic, strong) UIColor *baseColor;
+@end
+
+@implementation PBOledGlowView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.opaque = YES;
+        self.userInteractionEnabled = NO;
+        self.contentMode = UIViewContentModeRedraw;
+    }
+    return self;
+}
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    UIColor *bg = self.baseColor ?: [UIColor colorWithRed:8/255.0f green:8/255.0f blue:10/255.0f alpha:1.0f];
+    CGContextSetFillColorWithColor(ctx, bg.CGColor);
+    CGContextFillRect(ctx, rect);
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGFloat locs[2] = { 0.0f, 1.0f };
+
+    // Very subtle warm/rose-indigo atmospheric glow upper-right (matching OLED screenshots)
+    CGFloat comps1[8] = { 0.45f, 0.25f, 0.36f, 0.09f,  0.03f, 0.03f, 0.04f, 0.0f };
+    CGGradientRef g1 = CGGradientCreateWithColorComponents(cs, comps1, locs, 2);
+    CGPoint c1 = CGPointMake(rect.size.width * 0.72f, rect.size.height * 0.22f);
+    CGContextDrawRadialGradient(ctx, g1, c1, 0, c1, MAX(rect.size.width, rect.size.height) * 0.58f, 0);
+    CGGradientRelease(g1);
+
+    // Subtle cool cyan/indigo sheen lower-left
+    CGFloat comps2[8] = { 0.14f, 0.36f, 0.52f, 0.06f,  0.03f, 0.03f, 0.04f, 0.0f };
+    CGGradientRef g2 = CGGradientCreateWithColorComponents(cs, comps2, locs, 2);
+    CGPoint c2 = CGPointMake(rect.size.width * 0.16f, rect.size.height * 0.84f);
+    CGContextDrawRadialGradient(ctx, g2, c2, 0, c2, MAX(rect.size.width, rect.size.height) * 0.45f, 0);
+    CGGradientRelease(g2);
+
+    CGColorSpaceRelease(cs);
+}
+@end
+
+/// Minimalist OLED Bento pagination bar: dim dots, active white pill with soft #2EE59D mint glow, grid & menu buttons.
+@interface PBOledPaginationBar : UIView
+@property (nonatomic, assign) NSInteger numberOfPages;
+@property (nonatomic, assign) NSInteger currentPage;
+@property (nonatomic, strong) UIColor *currentPageIndicatorTintColor;
+@property (nonatomic, copy) void (^onSelectPage)(NSInteger index);
+@property (nonatomic, copy) void (^onTapGrid)(void);
+@property (nonatomic, copy) void (^onTapMenu)(UIButton *sender);
+@property (nonatomic, strong) UIButton *gridButton;
+@property (nonatomic, strong) UIButton *menuButton;
+@end
+
+@implementation PBOledPaginationBar
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        _currentPageIndicatorTintColor = [UIColor colorWithRed:46/255.0f green:229/255.0f blue:157/255.0f alpha:1.0f];
+
+        _gridButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        [_gridButton setImage:[PBTheme vectorIcon:@"grid" size:12.0f color:[UIColor colorWithRed:142/255.0f green:142/255.0f blue:152/255.0f alpha:1.0f]] forState:UIControlStateNormal];
+        [_gridButton addTarget:self action:@selector(handleGridTap) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_gridButton];
+
+        _menuButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        [_menuButton setImage:[PBTheme vectorIcon:@"more" size:13.0f color:[UIColor colorWithRed:142/255.0f green:142/255.0f blue:152/255.0f alpha:1.0f]] forState:UIControlStateNormal];
+        [_menuButton addTarget:self action:@selector(handleMenuTap:) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_menuButton];
+
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleBarTap:)];
+        [self addGestureRecognizer:tap];
+    }
+    return self;
+}
+
+- (void)setNumberOfPages:(NSInteger)numberOfPages {
+    if (_numberOfPages != numberOfPages) {
+        _numberOfPages = numberOfPages;
+        [self setNeedsLayout];
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)setCurrentPage:(NSInteger)currentPage {
+    if (_currentPage != currentPage) {
+        _currentPage = currentPage;
+        [self setNeedsDisplay];
+    }
+}
+
+- (void)setCurrentPageIndicatorTintColor:(UIColor *)color {
+    _currentPageIndicatorTintColor = color;
+    [self setNeedsDisplay];
+}
+
+- (void)handleGridTap { if (self.onTapGrid) self.onTapGrid(); }
+- (void)handleMenuTap:(UIButton *)sender { if (self.onTapMenu) self.onTapMenu(sender); }
+
+- (CGFloat)dotsTotalWidth {
+    NSInteger n = MAX(1, self.numberOfPages);
+    CGFloat dotW = 5.0f, pillW = 16.0f, gap = 10.0f;
+    return (n - 1) * dotW + pillW + MAX(0, n - 1) * gap;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    CGFloat dotsW = [self dotsTotalWidth];
+    CGFloat rightEdge = (w + dotsW) * 0.5f + 10.0f;
+    self.gridButton.frame = CGRectMake(rightEdge, (h - 24.0f) * 0.5f, 24.0f, 24.0f);
+    self.menuButton.frame = CGRectMake(rightEdge + 22.0f, (h - 24.0f) * 0.5f, 24.0f, 24.0f);
+}
+
+- (void)handleBarTap:(UITapGestureRecognizer *)gr {
+    if (self.numberOfPages <= 1) return;
+    CGPoint pt = [gr locationInView:self];
+    if (CGRectContainsPoint(self.gridButton.frame, pt) || CGRectContainsPoint(self.menuButton.frame, pt)) return;
+    CGFloat dotsW = [self dotsTotalWidth];
+    CGFloat x = (self.bounds.size.width - dotsW) * 0.5f;
+    CGFloat gap = 10.0f;
+    for (NSInteger i = 0; i < self.numberOfPages; i++) {
+        CGFloat itemW = (i == self.currentPage) ? 16.0f : 5.0f;
+        if (pt.x >= x - 6.0f && pt.x <= x + itemW + 6.0f) {
+            if (self.onSelectPage) self.onSelectPage(i);
+            return;
+        }
+        x += itemW + gap;
+    }
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    NSInteger n = MAX(1, self.numberOfPages);
+    CGFloat dotsW = [self dotsTotalWidth];
+    CGFloat x = (rect.size.width - dotsW) * 0.5f;
+    CGFloat cy = rect.size.height * 0.5f;
+    CGFloat gap = 10.0f;
+    UIColor *glow = self.currentPageIndicatorTintColor ?: [UIColor colorWithRed:46/255.0f green:229/255.0f blue:157/255.0f alpha:1.0f];
+
+    for (NSInteger i = 0; i < n; i++) {
+        if (i == self.currentPage) {
+            CGFloat pillW = 16.0f, pillH = 5.0f;
+            CGPoint center = CGPointMake(x + pillW * 0.5f, cy);
+            // Soft Mint #2EE59D glowing halo around active pill (matching OLED screenshots!)
+            CGContextSetFillColorWithColor(ctx, [glow colorWithAlphaComponent:0.14f].CGColor);
+            CGContextFillEllipseInRect(ctx, CGRectMake(center.x - 13.0f, center.y - 10.5f, 26.0f, 21.0f));
+            CGContextSetStrokeColorWithColor(ctx, [glow colorWithAlphaComponent:0.42f].CGColor);
+            CGContextSetLineWidth(ctx, 1.2f);
+            CGContextStrokeEllipseInRect(ctx, CGRectMake(center.x - 12.0f, center.y - 9.5f, 24.0f, 19.0f));
+
+            UIBezierPath *pill = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(x, cy - pillH * 0.5f, pillW, pillH) cornerRadius:pillH * 0.5f];
+            [[UIColor colorWithRed:244/255.0f green:244/255.0f blue:246/255.0f alpha:1.0f] setFill];
+            [pill fill];
+            x += pillW + gap;
+        } else {
+            CGFloat d = 5.0f;
+            CGContextSetFillColorWithColor(ctx, [UIColor colorWithRed:82/255.0f green:82/255.0f blue:94/255.0f alpha:0.95f].CGColor);
+            CGContextFillEllipseInRect(ctx, CGRectMake(x, cy - d * 0.5f, d, d));
+            x += d + gap;
+        }
+    }
+}
+
+@end
+
 @interface PBGridPageView : UIView
 @property (nonatomic, copy) NSString *pageId;
 @property (nonatomic, copy) NSString *pageTitle;
@@ -34,10 +206,10 @@
     CGFloat h = self.bounds.size.height;
     if (w < 40.0f || h < 40.0f) return;
 
-    CGFloat padL = 14.0f, padR = 14.0f, padT = 12.0f, padB = 26.0f;
+    CGFloat padL = 14.0f, padR = 14.0f, padT = 14.0f, padB = 34.0f;
     CGFloat gridW = w - padL - padR;
     CGFloat gridH = h - padT - padB;
-    CGFloat gap = 8.0f;
+    CGFloat gap = 12.0f;
 
     BOOL portrait = (h > w * 1.05f);
     NSInteger cols = 12;
@@ -141,12 +313,12 @@
 @property (nonatomic, strong) PBTheme *theme;
 @property (nonatomic, strong) PBPanelSnapshot *snapshot;
 
+@property (nonatomic, strong) PBOledGlowView *glowBackground;
 @property (nonatomic, strong) UIImageView *wallpaperView;
 @property (nonatomic, strong) UIView *wallpaperShade;
 @property (nonatomic, strong) UIScrollView *pagerView;
-@property (nonatomic, strong) UIPageControl *pageControl;
-@property (nonatomic, strong) UILabel *pageTitleLabel;
-@property (nonatomic, strong) UIButton *optionsButton;
+@property (nonatomic, strong) PBOledPaginationBar *pageControl;
+@property (nonatomic, strong) UIButton *pageBadgeButton;
 @property (nonatomic, strong) UILabel *offlineBanner;
 @property (nonatomic, strong) UILabel *toastBanner;
 @property (nonatomic, assign) NSInteger toastToken;
@@ -284,6 +456,10 @@
     [super viewDidLoad];
     self.view.backgroundColor = self.theme.backgroundColor;
 
+    _glowBackground = [[PBOledGlowView alloc] initWithFrame:CGRectZero];
+    _glowBackground.baseColor = self.theme.backgroundColor;
+    [self.view addSubview:_glowBackground];
+
     _wallpaperView = [[UIImageView alloc] initWithFrame:CGRectZero];
     _wallpaperView.contentMode = UIViewContentModeScaleAspectFill;
     _wallpaperView.clipsToBounds = YES;
@@ -310,29 +486,31 @@
     lp.delegate = self;
     [_pagerView addGestureRecognizer:lp];
 
-    _pageControl = [[UIPageControl alloc] initWithFrame:CGRectZero];
-    _pageControl.hidesForSinglePage = YES;
-    _pageControl.pageIndicatorTintColor = [UIColor colorWithWhite:1.0f alpha:0.22f];
+    __weak typeof(self) weakSelf = self;
+    _pageControl = [[PBOledPaginationBar alloc] initWithFrame:CGRectZero];
     _pageControl.currentPageIndicatorTintColor = self.theme.cpuColor;
-    [_pageControl addTarget:self action:@selector(onPageControlChanged:) forControlEvents:UIControlEventValueChanged];
+    _pageControl.onSelectPage = ^(NSInteger idx) {
+        [weakSelf navigateToPageIndex:idx animated:YES];
+    };
+    _pageControl.onTapGrid = ^{
+        [weakSelf openPageOverview];
+    };
+    _pageControl.onTapMenu = ^(UIButton *sender) {
+        [weakSelf onOpenOptions:sender];
+    };
     [self.view addSubview:_pageControl];
 
-    _pageTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    _pageTitleLabel.font = [PBTheme mediumFontOfSize:11.0f];
-    _pageTitleLabel.textColor = self.theme.dimColor;
-    _pageTitleLabel.userInteractionEnabled = YES;
-    UITapGestureRecognizer *titleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openPageOverview)];
-    [_pageTitleLabel addGestureRecognizer:titleTap];
-    [self.view addSubview:_pageTitleLabel];
-
-    _optionsButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_optionsButton setTitle:@"•••" forState:UIControlStateNormal];
-    [_optionsButton setTitleColor:[UIColor colorWithWhite:1.0f alpha:0.65f] forState:UIControlStateNormal];
-    _optionsButton.titleLabel.font = [PBTheme boldFontOfSize:14.0f];
-    _optionsButton.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.35f];
-    _optionsButton.layer.cornerRadius = 14.0f;
-    [_optionsButton addTarget:self action:@selector(onOpenOptions:) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:_optionsButton];
+    _pageBadgeButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _pageBadgeButton.backgroundColor = self.theme.cardColor;
+    _pageBadgeButton.layer.cornerRadius = 13.0f;
+    _pageBadgeButton.layer.borderWidth = 1.0f;
+    _pageBadgeButton.layer.borderColor = self.theme.borderColor.CGColor;
+    _pageBadgeButton.titleLabel.font = [PBTheme mediumFontOfSize:11.5f];
+    [_pageBadgeButton setTitleColor:self.theme.textColor forState:UIControlStateNormal];
+    _pageBadgeButton.contentEdgeInsets = UIEdgeInsetsMake(0, 12.0f, 0, 12.0f);
+    [_pageBadgeButton addTarget:self action:@selector(openPageOverview) forControlEvents:UIControlEventTouchUpInside];
+    _pageBadgeButton.hidden = YES;
+    [self.view addSubview:_pageBadgeButton];
 
     _offlineBanner = [[UILabel alloc] initWithFrame:CGRectZero];
     _offlineBanner.text = @"PC nicht verbunden — warte auf Agent…";
@@ -394,7 +572,7 @@
     [_nightOverlay addGestureRecognizer:wakeTap];
 
     _nightClockLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    _nightClockLabel.font = [PBTheme monoBoldFontOfSize:96.0f];
+    _nightClockLabel.font = [PBTheme ultraLightFontOfSize:104.0f];
     _nightClockLabel.textColor = [UIColor colorWithWhite:1.0f alpha:0.28f];
     _nightClockLabel.textAlignment = NSTextAlignmentCenter;
     [_nightOverlay addSubview:_nightClockLabel];
@@ -563,7 +741,7 @@
     while (v && v != self.pagerView) {
         if ([v isKindOfClass:[UIControl class]] || [v isKindOfClass:[UITableView class]]) return NO;
         NSString *cls = NSStringFromClass([v class]);
-        if ([cls isEqualToString:@"PBTrackpadWidgetView"]) return NO;
+        if ([cls isEqualToString:@"PBTrackpadWidgetView"] || [cls isEqualToString:@"PBHoldButton"]) return NO;
         v = v.superview;
     }
     return YES;
@@ -839,7 +1017,11 @@
 
     self.theme = [PBTheme themeWithName:themeName accentHex:accent];
     self.view.backgroundColor = self.theme.backgroundColor;
-    self.pageControl.currentPageIndicatorTintColor = self.theme.accentColor;
+    self.glowBackground.baseColor = self.theme.backgroundColor;
+    [self.glowBackground setNeedsDisplay];
+    self.pageControl.currentPageIndicatorTintColor = self.theme.cpuColor;
+    self.pageBadgeButton.backgroundColor = self.theme.cardColor;
+    self.pageBadgeButton.layer.borderColor = self.theme.borderColor.CGColor;
     [self.approvalOverlay applyTheme:self.theme];
 
     // Update wallpaper dim shade & trigger fetch if revision changed
@@ -948,6 +1130,7 @@
     CGFloat w = self.view.bounds.size.width;
     CGFloat h = self.view.bounds.size.height;
 
+    self.glowBackground.frame = self.view.bounds;
     self.wallpaperView.frame = self.view.bounds;
     self.wallpaperShade.frame = self.view.bounds;
 
@@ -960,9 +1143,8 @@
 
     [self scrollToPage:self.pageControl.currentPage animated:NO];
 
-    self.pageControl.frame = CGRectMake(60.0f, h - 22.0f, w - 120.0f, 18.0f);
-    self.pageTitleLabel.frame = CGRectMake(16.0f, h - 21.0f, 180.0f, 16.0f);
-    self.optionsButton.frame = CGRectMake(w - 46.0f, 8.0f, 36.0f, 28.0f);
+    self.pageControl.frame = CGRectMake(20.0f, h - 28.0f, w - 40.0f, 26.0f);
+    [self layoutPageBadge];
 
     CGFloat bannerW = MIN(360.0f, w - 40.0f);
     self.offlineBanner.frame = CGRectMake((w - bannerW) * 0.5f, 10.0f, bannerW, 28.0f);
@@ -983,14 +1165,6 @@
     if (page < 0 || (NSUInteger)page >= self.pageViews.count) return;
     CGFloat x = (CGFloat)page * self.pagerView.bounds.size.width;
     [self.pagerView setContentOffset:CGPointMake(x, 0) animated:animated];
-}
-
-- (void)onPageControlChanged:(UIPageControl *)sender {
-    self.lastUserTouchTs = [NSDate timeIntervalSinceReferenceDate];
-    self.snapshot.currentPageIndex = sender.currentPage;
-    [self scrollToPage:sender.currentPage animated:YES];
-    [self updatePageTitle];
-    [self broadcastSnapshot];
 }
 
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
@@ -1017,12 +1191,36 @@
     [self broadcastSnapshot];
 }
 
+- (void)layoutPageBadge {
+    if (self.pageBadgeButton.hidden) return;
+    [self.pageBadgeButton sizeToFit];
+    CGFloat bw = MAX(72.0f, MIN(180.0f, self.pageBadgeButton.bounds.size.width + 8.0f));
+    self.pageBadgeButton.frame = CGRectMake((self.view.bounds.size.width - bw) * 0.5f, 8.0f, bw, 26.0f);
+}
+
 - (void)updatePageTitle {
     NSInteger idx = self.pageControl.currentPage;
     if (idx >= 0 && (NSUInteger)idx < self.pageViews.count) {
-        self.pageTitleLabel.text = ((PBGridPageView *)self.pageViews[(NSUInteger)idx]).pageTitle;
+        PBGridPageView *pv = self.pageViews[(NSUInteger)idx];
+        NSString *title = pv.pageTitle;
+        // Show top-center floating pill when the page has a hero clock (like Screenshot 1's "♪ Music" pill) or multiple pages without clutter
+        BOOL hasTopHeroClock = NO;
+        for (NSDictionary *sp in pv.widgetSpecs) {
+            if ([[PBString(sp[@"type"], @"") lowercaseString] isEqualToString:@"clock"] && PBInt(sp[@"y"], 0) == 0) {
+                hasTopHeroClock = YES;
+                break;
+            }
+        }
+        if (hasTopHeroClock && title.length > 0) {
+            self.pageBadgeButton.hidden = NO;
+            [self.pageBadgeButton setImage:[PBTheme vectorIcon:@"music" size:12.0f color:self.theme.mutedColor] forState:UIControlStateNormal];
+            [self.pageBadgeButton setTitle:[@" " stringByAppendingString:title] forState:UIControlStateNormal];
+            [self layoutPageBadge];
+        } else {
+            self.pageBadgeButton.hidden = YES;
+        }
     } else {
-        self.pageTitleLabel.text = @"";
+        self.pageBadgeButton.hidden = YES;
     }
 }
 
@@ -1892,7 +2090,7 @@
     if (pop) {
         pop.sourceView = sender;
         pop.sourceRect = sender.bounds;
-        pop.permittedArrowDirections = UIPopoverArrowDirectionUp;
+        pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
     }
 
     [self presentViewController:sheet animated:YES completion:nil];

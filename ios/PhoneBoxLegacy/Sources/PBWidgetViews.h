@@ -6,11 +6,33 @@
 
 // Cross-widget / dashboard notifications
 FOUNDATION_EXPORT NSString * const PBDiscordDidActNotification;
-FOUNDATION_EXPORT NSString * const PBRefreshFeedNotification;    // userInfo: @{ @"feed": @"obs" | @"docker" | ... }
-FOUNDATION_EXPORT NSString * const PBWidgetToastNotification;    // userInfo: @{ @"text": @"...", @"error": @NO }
-FOUNDATION_EXPORT NSString * const PBNavigateToPageNotification; // userInfo: @{ @"pageId": @"..." } or @{ @"index": @(i) }
-FOUNDATION_EXPORT NSString * const PBSwitchPCNotification;       // userInfo: @{ @"id": @"<fingerprint>" }
+FOUNDATION_EXPORT NSString * const PBRefreshFeedNotification;        // userInfo: @{ @"feed": @"obs" | @"docker" | ... }
+FOUNDATION_EXPORT NSString * const PBWidgetToastNotification;        // userInfo: @{ @"text": @"...", @"error": @NO }
+FOUNDATION_EXPORT NSString * const PBNavigateToPageNotification;     // userInfo: @{ @"pageId": @"..." } or @{ @"index": @(i) }
+FOUNDATION_EXPORT NSString * const PBSwitchPCNotification;           // userInfo: @{ @"id": @"<fingerprint>" }
 FOUNDATION_EXPORT NSString * const PBRequestProcessKillNotification; // userInfo: @{ @"name": @"...", @"title": @"..." }
+
+/// Reusable OLED pill slider: supports fat pill track (Volume) and sleek track + white thumb (Media seek / inline volume).
+@interface PBPillSlider : UIControl
+@property (nonatomic, assign) float value; // 0..1
+@property (nonatomic, assign) BOOL thickPillStyle;
+@property (nonatomic, strong) UIColor *trackColor;
+@property (nonatomic, strong) UIColor *fillColor;
+@property (nonatomic, strong) UIColor *thumbColor;
+@property (nonatomic, assign, readonly) BOOL isTrackingTouch;
+@property (nonatomic, copy) void (^onValueChanged)(float value);
+@property (nonatomic, copy) void (^onCommitValue)(float value);
+@end
+
+/// Reusable OLED Hold-to-Confirm rectangular button (Power / Destructive actions).
+@interface PBHoldButton : UIView
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *subtitle;
+@property (nonatomic, strong) UIColor *fillTintColor;
+@property (nonatomic, assign) NSTimeInterval holdDuration; // default 0.85s
+@property (nonatomic, copy) void (^onHoldCompleted)(void);
+- (void)applyTheme:(PBTheme *)theme;
+@end
 
 /// Shared snapshot passed down to widgets on each poll tick (no duplicate state copies).
 @interface PBPanelSnapshot : NSObject
@@ -26,7 +48,7 @@ FOUNDATION_EXPORT NSString * const PBRequestProcessKillNotification; // userInfo
 @property (nonatomic, strong) NSDictionary *discord;     // /api/discord
 @property (nonatomic, strong) NSDictionary *discordChat; // /api/discord/chat
 @property (nonatomic, strong) NSDictionary *weather;     // Open-Meteo JSON
-@property (nonatomic, strong) NSMutableDictionary *feeds; // On-demand feeds keyed by name (obs, controls, docker, ha, etc.)
+@property (nonatomic, strong) NSMutableDictionary *feeds; // On-demand feeds keyed by name
 @property (nonatomic, copy) NSArray *pages;              // Enabled page dicts for pagebuttons
 @property (nonatomic, assign) NSInteger currentPageIndex;
 @property (nonatomic, assign) BOOL online;
@@ -38,7 +60,7 @@ FOUNDATION_EXPORT NSString * const PBRequestProcessKillNotification; // userInfo
 - (id)feedForKey:(NSString *)key;
 @end
 
-/// Base card view for all native PhoneBox widgets.
+/// Base OLED Bento card view for all native PhoneBox widgets.
 @interface PBWidgetCardView : UIView
 
 @property (nonatomic, copy, readonly) NSString *pageId;
@@ -51,6 +73,7 @@ FOUNDATION_EXPORT NSString * const PBRequestProcessKillNotification; // userInfo
 @property (nonatomic, strong, readonly) UILabel *headerLabel;
 @property (nonatomic, strong, readonly) UILabel *subHeaderLabel;
 @property (nonatomic, assign) BOOL hidesHeader;
+@property (nonatomic, assign) BOOL framelessCard;
 
 + (PBWidgetCardView *)widgetViewForSpec:(NSDictionary *)spec
                                  pageId:(NSString *)pageId
@@ -63,13 +86,12 @@ FOUNDATION_EXPORT NSString * const PBRequestProcessKillNotification; // userInfo
                       client:(PBAgentClient *)client;
 
 - (void)applyTheme:(PBTheme *)theme;
+- (void)setHeaderTitle:(NSString *)title color:(UIColor *)color;
 - (void)updateWithSnapshot:(PBPanelSnapshot *)snapshot;
 - (void)tickSecond;
 - (CGRect)contentBounds;
 
-// Helper to show a brief toast on the dashboard
 + (void)postToast:(NSString *)text isError:(BOOL)isError;
-// Helper to downscale an image safely on 512 MB RAM devices
 + (UIImage *)downscaledImageFromData:(NSData *)data maxDimension:(CGFloat)maxDim;
 
 @end

@@ -311,7 +311,7 @@
         self.headerLabel.text = [self.widgetType isEqualToString:@"nextup"] ? @"NEXT UP" : @"AGENDA";
         _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _tableView.backgroundColor = [UIColor clearColor];
-        _tableView.separatorColor = theme.borderColor;
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
         _tableView.rowHeight = 40.0f;
         _tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
@@ -548,7 +548,7 @@
         }
         _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _tableView.backgroundColor = [UIColor clearColor];
-        _tableView.separatorColor = theme.borderColor;
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
         _tableView.delegate = self;
         _tableView.rowHeight = 36.0f;
@@ -589,7 +589,211 @@
 - (void)layoutSubviews { [super layoutSubviews]; self.tableView.frame = [self contentBounds]; }
 @end
 
-#pragma mark - 5. PBSunMoonQuoteWidgetView (sun, moon, quote, prayer-times)
+#pragma mark - 5. PBPrayerTimesWidgetView (OLED GEBETSZEITEN matching Screenshot 1)
+
+static double PBDegToRad(double d) { return d * M_PI / 180.0; }
+static double PBRadToDeg(double r) { return r * 180.0 / M_PI; }
+static double PBFixAngle(double a) { double r = fmod(a, 360.0); return r < 0 ? r + 360.0 : r; }
+static double PBFixHour(double h) { double r = fmod(h, 24.0); return r < 0 ? r + 24.0 : r; }
+
+static void PBComputePrayerHours(NSDate *date, double lat, double lon, double tzHours, double outHours[6]) {
+    // Standard astronomical solar position + MWL (18° Fajr / 17° Isha, Shafi Asr)
+    NSCalendar *greg = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+    NSDateComponents *c = [greg components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay) fromDate:date];
+    NSInteger y = c.year, m = c.month, d = c.day;
+    if (m <= 2) { y -= 1; m += 12; }
+    double A = floor(y / 100.0);
+    double B = 2.0 - A + floor(A / 4.0);
+    double jd = floor(365.25 * (y + 4716)) + floor(30.6001 * (m + 1)) + d + B - 1524.5;
+    double D = jd - 2451545.0;
+
+    double g = PBFixAngle(357.529 + 0.98560028 * D);
+    double q = PBFixAngle(280.459 + 0.98564736 * D);
+    double L = PBFixAngle(q + 1.915 * sin(PBDegToRad(g)) + 0.020 * sin(PBDegToRad(2.0 * g)));
+    double e = 23.439 - 0.00000036 * D;
+    double RA = PBRadToDeg(atan2(cos(PBDegToRad(e)) * sin(PBDegToRad(L)), cos(PBDegToRad(L)))) / 15.0;
+    double decl = PBRadToDeg(asin(sin(PBDegToRad(e)) * sin(PBDegToRad(L))));
+    double eqT = q / 15.0 - PBFixHour(RA);
+    if (eqT > 12.0) eqT -= 24.0;
+    if (eqT < -12.0) eqT += 24.0;
+
+    double dhuhr = PBFixHour(12.0 + tzHours - lon / 15.0 - eqT);
+
+    // Helper for sun angle hour-offset
+    double latR = PBDegToRad(lat);
+    double decR = PBDegToRad(decl);
+    double (^angleDiff)(double) = ^double(double angleDeg) {
+        double num = -sin(PBDegToRad(angleDeg)) - sin(latR) * sin(decR);
+        double den = cos(latR) * cos(decR);
+        double val = MAX(-1.0, MIN(1.0, num / MAX(1e-6, den)));
+        return PBRadToDeg(acos(val)) / 15.0;
+    };
+
+    double sunAngle = 0.833;
+    double fajr = PBFixHour(dhuhr - angleDiff(18.0));
+    double sunrise = PBFixHour(dhuhr - angleDiff(sunAngle));
+    double maghrib = PBFixHour(dhuhr + angleDiff(sunAngle));
+    double isha = PBFixHour(dhuhr + angleDiff(17.0));
+
+    // Asr (Shafi: shadow factor = 1)
+    double asrAlt = -PBRadToDeg(atan(1.0 / (1.0 + tan(fabs(latR - decR)))));
+    double asr = PBFixHour(dhuhr + angleDiff(asrAlt));
+
+    outHours[0] = fajr;
+    outHours[1] = sunrise;
+    outHours[2] = dhuhr;
+    outHours[3] = asr;
+    outHours[4] = maghrib;
+    outHours[5] = isha;
+}
+
+static NSString *PBFormatHourMin(double h) {
+    NSInteger totalMin = (NSInteger)llround(PBFixHour(h) * 60.0) % (24 * 60);
+    return [NSString stringWithFormat:@"%02ld:%02ld", (long)(totalMin / 60), (long)(totalMin % 60)];
+}
+
+@interface PBPrayerTimesWidgetView : PBWidgetCardView
+@property (nonatomic, strong) UILabel *nextNameLabel;
+@property (nonatomic, strong) UILabel *countdownLabel;
+@property (nonatomic, strong) UIView *divider;
+@property (nonatomic, strong) NSMutableArray *rowLeftLabels;
+@property (nonatomic, strong) NSMutableArray *rowRightLabels;
+@property (nonatomic, assign) double lat;
+@property (nonatomic, assign) double lon;
+@property (nonatomic, copy) NSString *cityName;
+@end
+
+@implementation PBPrayerTimesWidgetView
+
+- (instancetype)initWithSpec:(NSDictionary *)spec pageId:(NSString *)pageId theme:(PBTheme *)theme client:(PBAgentClient *)client {
+    self = [super initWithSpec:spec pageId:pageId theme:theme client:client];
+    if (self) {
+        [self setHeaderTitle:@"GEBETSZEITEN" color:theme.mutedColor];
+        _lat = PBDouble(self.options[@"lat"], 50.7753);
+        _lon = PBDouble(self.options[@"lon"], 6.0839);
+        _cityName = PBString(self.options[@"city"], @"");
+        self.subHeaderLabel.text = _cityName;
+
+        _nextNameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _nextNameLabel.font = [PBTheme boldFontOfSize:18.0f];
+        _nextNameLabel.textColor = theme.cpuColor;
+        [self addSubview:_nextNameLabel];
+
+        _countdownLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _countdownLabel.font = [PBTheme tabularBoldFontOfSize:18.0f];
+        _countdownLabel.textColor = theme.textColor;
+        _countdownLabel.textAlignment = NSTextAlignmentRight;
+        [self addSubview:_countdownLabel];
+
+        _divider = [[UIView alloc] initWithFrame:CGRectZero];
+        _divider.backgroundColor = theme.borderColor;
+        [self addSubview:_divider];
+
+        NSArray *names = @[ @"Fadschr", @"Sonnenaufgang", @"Dhuhr", @"Asr", @"Maghrib", @"Ischa" ];
+        _rowLeftLabels = [NSMutableArray array];
+        _rowRightLabels = [NSMutableArray array];
+        for (NSUInteger i = 0; i < names.count; i++) {
+            UILabel *l = [[UILabel alloc] initWithFrame:CGRectZero];
+            l.text = names[i];
+            l.font = [PBTheme regularFontOfSize:(i == 1 ? 11.5f : 12.5f)];
+            l.textColor = (i == 1) ? theme.dimColor : theme.mutedColor;
+            [self addSubview:l];
+            [_rowLeftLabels addObject:l];
+
+            UILabel *r = [[UILabel alloc] initWithFrame:CGRectZero];
+            r.font = [PBTheme tabularRegularFontOfSize:(i == 1 ? 11.5f : 12.5f)];
+            r.textColor = (i == 1) ? theme.dimColor : theme.mutedColor;
+            r.textAlignment = NSTextAlignmentRight;
+            [self addSubview:r];
+            [_rowRightLabels addObject:r];
+        }
+        [self tickSecond];
+    }
+    return self;
+}
+
+- (void)updateWithSnapshot:(PBPanelSnapshot *)snapshot {
+    NSDictionary *wCfg = PBDict(snapshot.config[@"weather"]);
+    double lat = PBDouble(self.options[@"lat"], PBDouble(wCfg[@"lat"], self.lat));
+    double lon = PBDouble(self.options[@"lon"], PBDouble(wCfg[@"lon"], self.lon));
+    NSString *city = PBString(self.options[@"city"], PBString(wCfg[@"city"], @""));
+    self.lat = lat;
+    self.lon = lon;
+    if (city.length > 0) self.subHeaderLabel.text = city;
+    [self tickSecond];
+}
+
+- (void)tickSecond {
+    NSDate *now = [NSDate date];
+    double tzHours = (double)[[NSTimeZone localTimeZone] secondsFromGMTForDate:now] / 3600.0;
+    double hrs[6];
+    PBComputePrayerHours(now, self.lat, self.lon, tzHours, hrs);
+
+    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSDateComponents *nc = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond) fromDate:now];
+    double nowSec = nc.hour * 3600.0 + nc.minute * 60.0 + nc.second;
+
+    NSArray *names = @[ @"Fadschr", @"Sonnenaufgang", @"Dhuhr", @"Asr", @"Maghrib", @"Ischa" ];
+    NSInteger nextIdx = 0;
+    double minDiff = 1e9;
+    // Next prayer skips Sonnenaufgang (index 1)
+    NSInteger prayerIndices[5] = { 0, 2, 3, 4, 5 };
+    for (int k = 0; k < 5; k++) {
+        NSInteger idx = prayerIndices[k];
+        double targetSec = PBFixHour(hrs[idx]) * 3600.0;
+        double diff = targetSec - nowSec;
+        if (diff <= 0) diff += 86400.0;
+        if (diff < minDiff) {
+            minDiff = diff;
+            nextIdx = idx;
+        }
+    }
+
+    NSInteger rem = (NSInteger)llround(minDiff);
+    NSInteger rh = rem / 3600;
+    NSInteger rm = (rem % 3600) / 60;
+    NSInteger rs = rem % 60;
+    self.nextNameLabel.text = names[(NSUInteger)nextIdx];
+    self.countdownLabel.text = [NSString stringWithFormat:@"%02ld:%02ld:%02ld", (long)rh, (long)rm, (long)rs];
+
+    for (NSUInteger i = 0; i < 6; i++) {
+        UILabel *l = self.rowLeftLabels[i];
+        UILabel *r = self.rowRightLabels[i];
+        r.text = PBFormatHourMin(hrs[i]);
+        BOOL isNext = ((NSInteger)i == nextIdx);
+        if (i == 1) {
+            l.textColor = self.theme.dimColor;
+            r.textColor = self.theme.dimColor;
+        } else {
+            l.textColor = isNext ? self.theme.textColor : self.theme.mutedColor;
+            r.textColor = isNext ? self.theme.textColor : self.theme.mutedColor;
+        }
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect b = [self contentBounds];
+    CGFloat heroH = 24.0f;
+    self.nextNameLabel.frame = CGRectMake(b.origin.x, b.origin.y + 2.0f, b.size.width * 0.50f, heroH);
+    self.countdownLabel.frame = CGRectMake(b.origin.x + b.size.width * 0.50f, b.origin.y + 2.0f, b.size.width * 0.50f, heroH);
+
+    CGFloat divY = b.origin.y + heroH + 8.0f;
+    self.divider.frame = CGRectMake(b.origin.x, divY, b.size.width, 1.0f);
+
+    CGFloat listY = divY + 6.0f;
+    CGFloat avail = MAX(30.0f, CGRectGetMaxY(b) - listY);
+    CGFloat rowH = avail / 6.0f;
+    for (NSUInteger i = 0; i < 6; i++) {
+        CGFloat y = listY + (CGFloat)i * rowH;
+        ((UILabel *)self.rowLeftLabels[i]).frame = CGRectMake(b.origin.x, y, b.size.width * 0.65f, rowH);
+        ((UILabel *)self.rowRightLabels[i]).frame = CGRectMake(b.origin.x + b.size.width * 0.65f, y, b.size.width * 0.35f, rowH);
+    }
+}
+
+@end
+
+#pragma mark - 5b. PBSunMoonQuoteWidgetView (sun, moon, quote)
 
 @interface PBSunMoonQuoteWidgetView : PBWidgetCardView
 @property (nonatomic, strong) UILabel *bigLabel;
@@ -860,7 +1064,7 @@
         self.headerLabel.text = [[self.widgetType stringByReplacingOccurrencesOfString:@"-" withString:@" "] uppercaseString];
         _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
         _tableView.backgroundColor = [UIColor clearColor];
-        _tableView.separatorColor = theme.borderColor;
+        _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
         _tableView.delegate = self;
         _tableView.rowHeight = 38.0f;
@@ -1345,7 +1549,10 @@
     if ([type isEqualToString:@"counter"] || [type isEqualToString:@"water-intake"]) return [[PBCounterWaterWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     if ([type isEqualToString:@"breathe"]) return [[PBBreatheWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     if ([type isEqualToString:@"checklist"]) return [[PBChecklistWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
-    if ([type isEqualToString:@"sun"] || [type isEqualToString:@"moon"] || [type isEqualToString:@"quote"] || [type isEqualToString:@"prayer-times"]) {
+    if ([type isEqualToString:@"prayer-times"]) {
+        return [[PBPrayerTimesWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
+    }
+    if ([type isEqualToString:@"sun"] || [type isEqualToString:@"moon"] || [type isEqualToString:@"quote"]) {
         return [[PBSunMoonQuoteWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
     if ([type isEqualToString:@"button"] || [type isEqualToString:@"pagebuttons"] || [type isEqualToString:@"pcswitch"] || [type isEqualToString:@"label"] || [type isEqualToString:@"rules"]) {
