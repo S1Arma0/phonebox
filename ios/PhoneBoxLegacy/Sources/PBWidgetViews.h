@@ -15,6 +15,8 @@
 @property (nonatomic, strong) NSDictionary *work;
 @property (nonatomic, strong) NSDictionary *procs;
 @property (nonatomic, strong) NSDictionary *pushData;
+@property (nonatomic, strong) NSDictionary *discord;     // /api/discord
+@property (nonatomic, strong) NSDictionary *discordChat; // /api/discord/chat
 @property (nonatomic, strong) NSDictionary *weather; // Open-Meteo JSON via /api/proxy
 @property (nonatomic, assign) BOOL online;
 @property (nonatomic, assign) BOOL viaUSB;

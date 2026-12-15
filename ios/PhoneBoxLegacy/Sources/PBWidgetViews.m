@@ -431,6 +431,9 @@ static NSString *PBWeatherDescription(NSInteger code) {
 @interface PBTimerWidgetView : PBWidgetCardView
 @end
 
+@interface PBDiscordWidgetView : PBWidgetCardView
+@end
+
 @interface PBFallbackWidgetView : PBWidgetCardView
 @end
 
@@ -480,6 +483,9 @@ static NSString *PBWeatherDescription(NSInteger code) {
     }
     if ([type isEqualToString:@"pomodoro"] || [type isEqualToString:@"timer"] || [type isEqualToString:@"stopwatch"]) {
         return [[PBTimerWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
+    }
+    if ([type isEqualToString:@"discord"] || [type isEqualToString:@"discord-bar"] || [type isEqualToString:@"discord-controls"] || [type isEqualToString:@"discord-pings"] || [type isEqualToString:@"discord-chat"]) {
+        return [[PBDiscordWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
     if ([type isEqualToString:@"note"] || [type isEqualToString:@"push"] || [type isEqualToString:@"inbox"] || [type isEqualToString:@"forecast"] || [type isEqualToString:@"onair"] || [type isEqualToString:@"command"]) {
         return [[PBPushNoteWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
@@ -2013,7 +2019,379 @@ static NSString *PBWeatherDescription(NSInteger code) {
 
 @end
 
-#pragma mark - 14. PBFallbackWidgetView
+#pragma mark - 14. PBDiscordWidgetView (discord, discord-bar, discord-controls, discord-pings, discord-chat)
+
+static NSString * const PBDiscordDidActNotification = @"PBDiscordDidActNotification";
+
+@interface PBDiscordWidgetView () <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UIColor *blurpleColor;
+@property (nonatomic, strong) UILabel *channelBanner;
+@property (nonatomic, strong) UISegmentedControl *tabControl;
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UILabel *emptyLabel;
+@property (nonatomic, strong) UIButton *muteBtn;
+@property (nonatomic, strong) UIButton *deafenBtn;
+@property (nonatomic, strong) UIButton *modeBtn;
+@property (nonatomic, strong) UIButton *leaveBtn;
+
+@property (nonatomic, copy) NSArray *members;
+@property (nonatomic, copy) NSArray *channels;
+@property (nonatomic, copy) NSArray *notifications;
+@property (nonatomic, copy) NSArray *chatMessages;
+@property (nonatomic, assign) BOOL inCall;
+@property (nonatomic, assign) BOOL canControl;
+@property (nonatomic, assign) BOOL canJoin;
+@property (nonatomic, assign) BOOL userPickedTab;
+@property (nonatomic, copy) NSString *actionHint;
+@end
+
+@implementation PBDiscordWidgetView
+
+- (UIButton *)makeDiscordButton:(NSString *)title action:(SEL)sel {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:self.theme.textColor forState:UIControlStateNormal];
+    b.titleLabel.font = [PBTheme boldFontOfSize:13.0f];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.titleLabel.minimumScaleFactor = 0.7f;
+    b.backgroundColor = self.theme.cardHighlightColor;
+    b.layer.cornerRadius = 8.0f;
+    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (instancetype)initWithSpec:(NSDictionary *)spec pageId:(NSString *)pageId theme:(PBTheme *)theme client:(PBAgentClient *)client {
+    self = [super initWithSpec:spec pageId:pageId theme:theme client:client];
+    if (self) {
+        _blurpleColor = [UIColor colorWithRed:88/255.0f green:101/255.0f blue:242/255.0f alpha:1.0f];
+        self.headerLabel.textColor = _blurpleColor;
+        if ([self.widgetType isEqualToString:@"discord-pings"]) self.headerLabel.text = @"DISCORD PINGS";
+        else if ([self.widgetType isEqualToString:@"discord-chat"]) self.headerLabel.text = @"DISCORD CHAT";
+        else self.headerLabel.text = @"DISCORD";
+
+        _channelBanner = [[UILabel alloc] initWithFrame:CGRectZero];
+        _channelBanner.font = [PBTheme boldFontOfSize:14.0f];
+        _channelBanner.textColor = theme.textColor;
+        _channelBanner.lineBreakMode = NSLineBreakByTruncatingTail;
+        [self addSubview:_channelBanner];
+
+        _tabControl = [[UISegmentedControl alloc] initWithItems:@[ @"Voice", @"Channels", @"Pings" ]];
+        _tabControl.selectedSegmentIndex = 0;
+        _tabControl.tintColor = _blurpleColor;
+        [_tabControl setTitleTextAttributes:@{ NSFontAttributeName: [PBTheme mediumFontOfSize:11.0f], NSForegroundColorAttributeName: theme.textColor }
+                                   forState:UIControlStateNormal];
+        [_tabControl addTarget:self action:@selector(onTabChanged) forControlEvents:UIControlEventValueChanged];
+        [self addSubview:_tabControl];
+
+        _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+        _tableView.backgroundColor = [UIColor clearColor];
+        _tableView.separatorColor = theme.borderColor;
+        _tableView.dataSource = self;
+        _tableView.delegate = self;
+        _tableView.rowHeight = 36.0f;
+        _tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
+        [self addSubview:_tableView];
+
+        _emptyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _emptyLabel.textAlignment = NSTextAlignmentCenter;
+        _emptyLabel.numberOfLines = 3;
+        _emptyLabel.font = [PBTheme regularFontOfSize:12.5f];
+        _emptyLabel.textColor = theme.dimColor;
+        _emptyLabel.text = @"Connecting to Discord…";
+        [self addSubview:_emptyLabel];
+
+        _muteBtn = [self makeDiscordButton:@"Mic" action:@selector(onMute)];
+        _deafenBtn = [self makeDiscordButton:@"Deafen" action:@selector(onDeafen)];
+        _modeBtn = [self makeDiscordButton:@"VAD" action:@selector(onInputMode)];
+        _leaveBtn = [self makeDiscordButton:@"Leave" action:@selector(onLeave)];
+        [self addSubview:_muteBtn];
+        [self addSubview:_deafenBtn];
+        [self addSubview:_modeBtn];
+        [self addSubview:_leaveBtn];
+    }
+    return self;
+}
+
+- (BOOL)isBarOnly {
+    return [self.widgetType isEqualToString:@"discord-bar"] || [self.widgetType isEqualToString:@"discord-controls"];
+}
+
+- (BOOL)isPingsOnly {
+    return [self.widgetType isEqualToString:@"discord-pings"];
+}
+
+- (BOOL)isChatOnly {
+    return [self.widgetType isEqualToString:@"discord-chat"];
+}
+
+- (void)onTabChanged {
+    self.userPickedTab = YES;
+    [self refreshEmptyState];
+    [self.tableView reloadData];
+}
+
+- (void)sendDiscordAction:(NSString *)action query:(NSString *)query {
+    NSMutableString *path = [NSMutableString stringWithFormat:@"/api/discord/%@", PBPercentEncodeQueryValue(action)];
+    if (query.length > 0) [path appendFormat:@"?%@", query];
+    __weak typeof(self) weakSelf = self;
+    [self.client postJSON:path body:nil completion:^(NSInteger status, id json, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PBDiscordWidgetView *s = weakSelf;
+            if (!s) return;
+            if (status == 200) {
+                s.actionHint = nil;
+                [[NSNotificationCenter defaultCenter] postNotificationName:PBDiscordDidActNotification object:nil];
+            } else {
+                NSString *msg = PBString(PBDict(json)[@"error"], @"Discord action failed");
+                s.actionHint = msg;
+                s.subHeaderLabel.text = msg;
+                s.subHeaderLabel.textColor = s.theme.warnColor;
+            }
+        });
+    }];
+}
+
+- (void)onMute { [self sendDiscordAction:@"mute" query:nil]; }
+- (void)onDeafen { [self sendDiscordAction:@"deafen" query:nil]; }
+- (void)onInputMode { [self sendDiscordAction:@"inputmode" query:nil]; }
+- (void)onLeave { [self sendDiscordAction:@"leave" query:nil]; }
+
+- (void)updateWithSnapshot:(PBPanelSnapshot *)snapshot {
+    NSDictionary *dc = PBDict(snapshot.discord);
+    if (!dc) {
+        self.emptyLabel.text = snapshot.online ? @"Loading Discord…" : @"PC offline";
+        self.emptyLabel.hidden = NO;
+        [self setNeedsLayout];
+        return;
+    }
+
+    BOOL enabled = PBBool(dc[@"enabled"], NO);
+    NSDictionary *snap = PBDict(dc[@"snapshot"]);
+    BOOL connected = PBBool(snap[@"connected"], NO);
+    NSString *dcErr = PBString(snap[@"error"], @"");
+    NSString *user = PBString(snap[@"user"], @"");
+    NSString *chId = PBString(snap[@"channelId"], @"");
+    NSString *chName = PBString(snap[@"channelName"], @"");
+    BOOL muted = PBBool(snap[@"muted"], NO);
+    BOOL deafened = PBBool(snap[@"deafened"], NO);
+    NSString *inputMode = PBString(snap[@"inputMode"], @"");
+
+    self.inCall = (chId.length > 0 || chName.length > 0);
+    self.canControl = PBBool(dc[@"control"], NO);
+    self.canJoin = PBBool(dc[@"joinControl"], self.canControl);
+    self.members = PBArray(snap[@"members"]) ?: @[];
+    self.channels = PBArray(snap[@"channels"]) ?: @[];
+    self.notifications = PBArray(snap[@"notifications"]) ?: @[];
+
+    NSDictionary *chat = PBDict(snapshot.discordChat);
+    self.chatMessages = PBArray(chat[@"messages"]) ?: @[];
+
+    if (!self.actionHint) {
+        self.subHeaderLabel.textColor = connected ? self.theme.mutedColor : self.theme.warnColor;
+        if (!enabled) self.subHeaderLabel.text = @"Disabled";
+        else if (!connected) self.subHeaderLabel.text = dcErr.length > 0 ? dcErr : @"Disconnected";
+        else self.subHeaderLabel.text = user;
+    }
+
+    if (!enabled) {
+        self.channelBanner.text = @"Discord disabled in PC Settings";
+        self.channelBanner.textColor = self.theme.dimColor;
+    } else if (!connected) {
+        self.channelBanner.text = dcErr.length > 0 ? dcErr : @"Open Discord on PC";
+        self.channelBanner.textColor = self.theme.warnColor;
+    } else if (self.inCall) {
+        self.channelBanner.text = [NSString stringWithFormat:@"● %@ (%lu)", chName.length > 0 ? chName : @"Voice", (unsigned long)self.members.count];
+        self.channelBanner.textColor = self.theme.okColor;
+    } else {
+        self.channelBanner.text = @"Not in a voice channel";
+        self.channelBanner.textColor = self.theme.mutedColor;
+    }
+
+    // Auto-select Voice when in call, Channels when idle (until user manually switches tab)
+    if (!self.userPickedTab && ![self isBarOnly] && ![self isPingsOnly] && ![self isChatOnly]) {
+        self.tabControl.selectedSegmentIndex = self.inCall ? 0 : 1;
+    }
+
+    // Update control buttons
+    BOOL effectiveMute = muted || deafened;
+    [self.muteBtn setTitle:(effectiveMute ? @"Mic Off" : @"Mic On") forState:UIControlStateNormal];
+    self.muteBtn.backgroundColor = effectiveMute ? [self.theme.errColor colorWithAlphaComponent:0.82f] : self.theme.cardHighlightColor;
+    [self.muteBtn setTitleColor:(effectiveMute ? [UIColor whiteColor] : self.theme.textColor) forState:UIControlStateNormal];
+
+    [self.deafenBtn setTitle:(deafened ? @"Deafened" : @"Deafen") forState:UIControlStateNormal];
+    self.deafenBtn.backgroundColor = deafened ? [self.theme.errColor colorWithAlphaComponent:0.82f] : self.theme.cardHighlightColor;
+    [self.deafenBtn setTitleColor:(deafened ? [UIColor whiteColor] : self.theme.textColor) forState:UIControlStateNormal];
+
+    BOOL isPTT = [inputMode isEqualToString:@"PUSH_TO_TALK"];
+    [self.modeBtn setTitle:(isPTT ? @"PTT" : @"VAD") forState:UIControlStateNormal];
+    self.modeBtn.hidden = (inputMode.length == 0);
+    self.modeBtn.backgroundColor = isPTT ? [self.blurpleColor colorWithAlphaComponent:0.45f] : self.theme.cardHighlightColor;
+
+    self.leaveBtn.enabled = self.inCall && connected;
+    self.leaveBtn.alpha = self.leaveBtn.enabled ? 1.0f : 0.35f;
+    self.leaveBtn.backgroundColor = self.leaveBtn.enabled ? [self.theme.errColor colorWithAlphaComponent:0.75f] : self.theme.cardHighlightColor;
+
+    self.muteBtn.enabled = connected;
+    self.deafenBtn.enabled = connected;
+    self.modeBtn.enabled = connected;
+
+    [self refreshEmptyState];
+    [self.tableView reloadData];
+    [self setNeedsLayout];
+}
+
+- (void)refreshEmptyState {
+    if ([self isBarOnly]) {
+        self.emptyLabel.hidden = YES;
+        return;
+    }
+    NSInteger count = [self tableView:self.tableView numberOfRowsInSection:0];
+    self.emptyLabel.hidden = (count > 0);
+    if (count == 0) {
+        if ([self isChatOnly]) self.emptyLabel.text = @"No chat messages\n(enable Discord Chat in PC Settings)";
+        else if ([self isPingsOnly] || self.tabControl.selectedSegmentIndex == 2) self.emptyLabel.text = @"No Discord notifications";
+        else if (self.tabControl.selectedSegmentIndex == 1) self.emptyLabel.text = @"No voice channels available";
+        else self.emptyLabel.text = self.inCall ? @"Only you in voice" : @"Not in a voice channel";
+    }
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if ([self isBarOnly]) return 0;
+    if ([self isChatOnly]) return (NSInteger)self.chatMessages.count;
+    if ([self isPingsOnly]) return (NSInteger)self.notifications.count;
+    if (self.tabControl.selectedSegmentIndex == 0) return (NSInteger)self.members.count;
+    if (self.tabControl.selectedSegmentIndex == 1) return (NSInteger)self.channels.count;
+    return (NSInteger)self.notifications.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cid = @"PBDiscordCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
+        cell.backgroundColor = [UIColor clearColor];
+        cell.textLabel.font = [PBTheme mediumFontOfSize:13.0f];
+        cell.detailTextLabel.font = [PBTheme regularFontOfSize:11.0f];
+    }
+
+    NSUInteger row = (NSUInteger)indexPath.row;
+    if ([self isChatOnly]) {
+        NSDictionary *m = PBDict(self.chatMessages[row]);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = PBString(m[@"author"], @"User");
+        cell.textLabel.textColor = self.blurpleColor;
+        cell.detailTextLabel.text = PBString(m[@"text"], @"");
+        cell.detailTextLabel.textColor = self.theme.textColor;
+        return cell;
+    }
+
+    if ([self isPingsOnly] || self.tabControl.selectedSegmentIndex == 2) {
+        NSDictionary *n = PBDict(self.notifications[row]);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = PBString(n[@"title"], @"Discord");
+        cell.textLabel.textColor = self.theme.textColor;
+        cell.detailTextLabel.text = PBString(n[@"body"], @"");
+        cell.detailTextLabel.textColor = self.theme.mutedColor;
+        return cell;
+    }
+
+    if (self.tabControl.selectedSegmentIndex == 0) {
+        NSDictionary *m = PBDict(self.members[row]);
+        BOOL speaking = PBBool(m[@"speaking"], NO);
+        BOOL muted = PBBool(m[@"muted"], NO);
+        BOOL deaf = PBBool(m[@"deafened"], NO);
+        NSString *dot = speaking ? @"● " : @"○ ";
+        NSMutableArray *flags = [NSMutableArray array];
+        if (speaking) [flags addObject:@"Speaking"];
+        if (deaf) [flags addObject:@"Deafened"];
+        else if (muted) [flags addObject:@"Muted"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = [NSString stringWithFormat:@"%@%@", dot, PBString(m[@"name"], @"Member")];
+        cell.textLabel.textColor = speaking ? self.theme.okColor : self.theme.textColor;
+        cell.detailTextLabel.text = [flags componentsJoinedByString:@" · "];
+        cell.detailTextLabel.textColor = (deaf || muted) ? self.theme.errColor : self.theme.mutedColor;
+        return cell;
+    }
+
+    // Channels tab (tap to join!)
+    NSDictionary *ch = PBDict(self.channels[row]);
+    NSString *guild = PBString(ch[@"guild"], @"Server");
+    NSString *name = PBString(ch[@"name"], @"Voice");
+    NSInteger cnt = PBInt(ch[@"count"], (NSInteger)PBArray(ch[@"people"]).count);
+    cell.selectionStyle = self.canJoin ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+    cell.textLabel.text = cnt > 0 ? [NSString stringWithFormat:@"%@  (%ld)", name, (long)cnt] : name;
+    cell.textLabel.textColor = self.theme.textColor;
+    cell.detailTextLabel.text = self.canJoin ? [NSString stringWithFormat:@"%@ · Tap to join", guild] : guild;
+    cell.detailTextLabel.textColor = self.theme.mutedColor;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if ([self isBarOnly] || [self isPingsOnly] || [self isChatOnly]) return;
+    if (self.tabControl.selectedSegmentIndex != 1) return;
+    NSUInteger row = (NSUInteger)indexPath.row;
+    if (row >= self.channels.count) return;
+    NSString *chId = PBString(PBDict(self.channels[row])[@"id"], @"");
+    if (chId.length > 0) {
+        NSString *q = [NSString stringWithFormat:@"channel=%@", PBPercentEncodeQueryValue(chId)];
+        [self sendDiscordAction:@"join" query:q];
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect b = [self contentBounds];
+    BOOL barOnly = [self isBarOnly];
+    BOOL listOnly = [self isPingsOnly] || [self isChatOnly];
+
+    self.channelBanner.hidden = listOnly;
+    self.tabControl.hidden = barOnly || listOnly || (b.size.height < 145.0f);
+    self.tableView.hidden = barOnly;
+    self.muteBtn.hidden = listOnly;
+    self.deafenBtn.hidden = listOnly;
+    self.leaveBtn.hidden = listOnly;
+    if (listOnly) self.modeBtn.hidden = YES;
+
+    if (listOnly) {
+        self.tableView.frame = b;
+        self.emptyLabel.frame = b;
+        return;
+    }
+
+    CGFloat btnH = MIN(38.0f, MAX(28.0f, b.size.height * 0.22f));
+    CGFloat btnY = CGRectGetMaxY(b) - btnH;
+    CGFloat gap = 6.0f;
+
+    NSArray *btns = self.modeBtn.hidden
+        ? @[ self.muteBtn, self.deafenBtn, self.leaveBtn ]
+        : @[ self.muteBtn, self.deafenBtn, self.modeBtn, self.leaveBtn ];
+    CGFloat bw = (b.size.width - gap * (CGFloat)(btns.count - 1)) / (CGFloat)btns.count;
+    for (NSUInteger i = 0; i < btns.count; i++) {
+        UIButton *btn = btns[i];
+        btn.frame = CGRectMake(b.origin.x + (CGFloat)i * (bw + gap), btnY, bw, btnH);
+    }
+
+    CGFloat y = b.origin.y;
+    self.channelBanner.frame = CGRectMake(b.origin.x, y, b.size.width, 20.0f);
+    y += 24.0f;
+
+    if (barOnly) return;
+
+    if (!self.tabControl.hidden) {
+        self.tabControl.frame = CGRectMake(b.origin.x, y, b.size.width, 26.0f);
+        y += 32.0f;
+    }
+
+    CGFloat listH = MAX(0.0f, btnY - y - 6.0f);
+    CGRect listRect = CGRectMake(b.origin.x, y, b.size.width, listH);
+    self.tableView.frame = listRect;
+    self.emptyLabel.frame = listRect;
+}
+
+@end
+
+#pragma mark - 15. PBFallbackWidgetView
 
 @interface PBFallbackWidgetView ()
 @property (nonatomic, strong) UILabel *infoLabel;

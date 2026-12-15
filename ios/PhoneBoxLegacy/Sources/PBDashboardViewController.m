@@ -167,6 +167,8 @@
 @property (nonatomic, assign) BOOL needsWork;
 @property (nonatomic, assign) BOOL needsProcs;
 @property (nonatomic, assign) BOOL needsPush;
+@property (nonatomic, assign) BOOL needsDiscord;
+@property (nonatomic, assign) BOOL needsDiscordChat;
 @property (nonatomic, assign) BOOL needsWeather;
 
 // Timers & in-flight guards
@@ -181,6 +183,8 @@
 @property (nonatomic, assign) BOOL workInFlight;
 @property (nonatomic, assign) BOOL procsInFlight;
 @property (nonatomic, assign) BOOL pushInFlight;
+@property (nonatomic, assign) BOOL discordInFlight;
+@property (nonatomic, assign) BOOL discordChatInFlight;
 @property (nonatomic, assign) BOOL approvalsInFlight;
 @property (nonatomic, assign) BOOL weatherInFlight;
 @property (nonatomic, assign) NSTimeInterval lastWeatherTs;
@@ -205,6 +209,7 @@
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_tickTimer invalidate];
     [_client invalidate];
 }
@@ -283,8 +288,18 @@
     [self.view addSubview:_nightOverlay];
 
     [self buildFallbackLayout];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onDiscordActionCompleted)
+                                                 name:@"PBDiscordDidActNotification"
+                                               object:nil];
     [self.client startUSB];
     [self startPolling];
+}
+
+- (void)onDiscordActionCompleted {
+    if (self.needsDiscord) {
+        [self fetchDiscord];
+    }
 }
 
 - (void)switchToComputer:(PBPairedComputer *)computer {
@@ -302,8 +317,18 @@
     self.offlineBanner.hidden = YES;
 
     [self buildFallbackLayout];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onDiscordActionCompleted)
+                                                 name:@"PBDiscordDidActNotification"
+                                               object:nil];
     [self.client startUSB];
     [self startPolling];
+}
+
+- (void)onDiscordActionCompleted {
+    if (self.needsDiscord) {
+        [self fetchDiscord];
+    }
 }
 
 - (void)applicationDidBecomeActive {
@@ -404,6 +429,8 @@
     self.needsWork = NO;
     self.needsProcs = NO;
     self.needsPush = NO;
+    self.needsDiscord = NO;
+    self.needsDiscordChat = NO;
     self.needsWeather = NO;
 
     NSInteger targetIndex = 0;
@@ -427,6 +454,10 @@
             if ([t isEqualToString:@"sessions"] || [t isEqualToString:@"github"]) self.needsWork = YES;
             if ([t isEqualToString:@"processes"] || [t isEqualToString:@"topprocs"]) self.needsProcs = YES;
             if ([t isEqualToString:@"push"] || [t isEqualToString:@"inbox"]) self.needsPush = YES;
+            if ([t isEqualToString:@"discord"] || [t isEqualToString:@"discord-bar"] || [t isEqualToString:@"discord-controls"] || [t isEqualToString:@"discord-pings"] || [t isEqualToString:@"discord-chat"]) {
+                self.needsDiscord = YES;
+                if ([t isEqualToString:@"discord-chat"]) self.needsDiscordChat = YES;
+            }
             if ([t isEqualToString:@"forecast"] || ([t isEqualToString:@"clock"] && PBBool(PBDict(w[@"options"])[@"weather"], YES))) {
                 self.needsWeather = YES;
             }
@@ -455,6 +486,8 @@
     if (self.needsWork) [self fetchWork];
     if (self.needsProcs) [self fetchProcs];
     if (self.needsPush) [self fetchPush];
+    if (self.needsDiscord) [self fetchDiscord];
+    if (self.needsDiscordChat) [self fetchDiscordChat];
     if (self.needsWeather) [self fetchWeatherIfDue:YES];
 }
 
@@ -552,17 +585,19 @@
     // 1 s: /api/state
     [self fetchState];
 
-    // 2 s: /api/approvals
+    // 2 s: /api/approvals & /api/discord
     if (self.tickCounter % 2 == 0) {
         [self fetchApprovals];
+        if (self.needsDiscord) [self fetchDiscord];
     }
     // 4 s: /api/media
     if (self.needsMedia && (self.tickCounter % 4 == 0)) {
         [self fetchMedia];
     }
-    // 5 s: /api/procs
-    if (self.needsProcs && (self.tickCounter % 5 == 0)) {
-        [self fetchProcs];
+    // 5 s: /api/procs & /api/discord/chat
+    if (self.tickCounter % 5 == 0) {
+        if (self.needsProcs) [self fetchProcs];
+        if (self.needsDiscordChat) [self fetchDiscordChat];
     }
     // 8 s: /api/work
     if (self.needsWork && (self.tickCounter % 8 == 0)) {
@@ -791,6 +826,40 @@
             s.pushInFlight = NO;
             if (status == 200 && PBDict(json)) {
                 s.snapshot.pushData = PBDict(json);
+                [s broadcastSnapshot];
+            }
+        });
+    }];
+}
+
+- (void)fetchDiscord {
+    if (self.discordInFlight || !self.client) return;
+    self.discordInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    [self.client getJSON:@"/api/discord" completion:^(NSInteger status, id json, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PBDashboardViewController *s = weakSelf;
+            if (!s) return;
+            s.discordInFlight = NO;
+            if (status == 200 && PBDict(json)) {
+                s.snapshot.discord = PBDict(json);
+                [s broadcastSnapshot];
+            }
+        });
+    }];
+}
+
+- (void)fetchDiscordChat {
+    if (self.discordChatInFlight || !self.client) return;
+    self.discordChatInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    [self.client getJSON:@"/api/discord/chat" completion:^(NSInteger status, id json, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PBDashboardViewController *s = weakSelf;
+            if (!s) return;
+            s.discordChatInFlight = NO;
+            if (status == 200 && PBDict(json)) {
+                s.snapshot.discordChat = PBDict(json);
                 [s broadcastSnapshot];
             }
         });
