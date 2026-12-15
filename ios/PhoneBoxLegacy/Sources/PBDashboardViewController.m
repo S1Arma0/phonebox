@@ -21,6 +21,7 @@
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
+        self.backgroundColor = [UIColor clearColor];
         _widgetViews = [NSMutableArray array];
         _widgetSpecs = [NSMutableArray array];
     }
@@ -54,7 +55,6 @@
 
     if (portrait) {
         cols = self.tabletRows ? 12 : 6;
-        // Pack widgets in reading order for upright orientation
         NSMutableArray *occ = [NSMutableArray array];
         NSMutableArray *placedRects = [NSMutableArray arrayWithCapacity:self.widgetSpecs.count];
         NSInteger maxRow = 12;
@@ -109,7 +109,6 @@
         return;
     }
 
-    // Standard Landscape Grid (12×6 or 12×tabletRows)
     CGFloat cellW = (gridW - gap * (cols - 1)) / (CGFloat)cols;
     CGFloat cellH = (gridH - gap * (rows - 1)) / (CGFloat)rows;
 
@@ -137,31 +136,47 @@
 
 @end
 
-@interface PBDashboardViewController () <UIScrollViewDelegate, PBUSBLinkDelegate, PBApprovalOverlayDelegate>
+@interface PBDashboardViewController () <UIScrollViewDelegate, UIGestureRecognizerDelegate, PBUSBLinkDelegate, PBApprovalOverlayDelegate>
 @property (nonatomic, strong) PBAgentClient *client;
 @property (nonatomic, strong) PBTheme *theme;
 @property (nonatomic, strong) PBPanelSnapshot *snapshot;
 
+@property (nonatomic, strong) UIImageView *wallpaperView;
+@property (nonatomic, strong) UIView *wallpaperShade;
 @property (nonatomic, strong) UIScrollView *pagerView;
 @property (nonatomic, strong) UIPageControl *pageControl;
 @property (nonatomic, strong) UILabel *pageTitleLabel;
 @property (nonatomic, strong) UIButton *optionsButton;
 @property (nonatomic, strong) UILabel *offlineBanner;
+@property (nonatomic, strong) UILabel *toastBanner;
+@property (nonatomic, assign) NSInteger toastToken;
 @property (nonatomic, strong) PBApprovalOverlayView *approvalOverlay;
 
-// Night mode dim overlay
+// Page overview overlay
+@property (nonatomic, strong) UIView *overviewOverlay;
+@property (nonatomic, strong) UIScrollView *overviewScroll;
+@property (nonatomic, strong) UILabel *overviewTitleLabel;
+@property (nonatomic, strong) UIButton *overviewCloseBtn;
+
+// Night mode dim overlay + brightness dimming
 @property (nonatomic, strong) UIView *nightOverlay;
 @property (nonatomic, strong) UILabel *nightClockLabel;
 @property (nonatomic, strong) UILabel *nightDateLabel;
 @property (nonatomic, assign) BOOL manualNightMode;
 @property (nonatomic, assign) NSTimeInterval wakeUntilTs;
+@property (nonatomic, assign) BOOL nightBrightnessDimmed;
+@property (nonatomic, assign) CGFloat savedBrightness;
 
 @property (nonatomic, strong) NSMutableArray *pageViews;   // PBGridPageView*
 @property (nonatomic, strong) NSMutableArray *allWidgets;  // PBWidgetCardView*
 @property (nonatomic, copy) NSString *loadedConfigVersion;
 @property (nonatomic, copy) NSString *lastLayoutKey;
+@property (nonatomic, copy) NSString *loadedWallpaperRev;
+@property (nonatomic, copy) NSString *lastPushVersion;
+@property (nonatomic, assign) long long lastEventSeq;
+@property (nonatomic, assign) BOOL hasEventSeq;
 
-// Needed data flags (avoid polling unused endpoints -> saves CPU/RAM/battery)
+// Core + dynamic on-demand feeds (only polls endpoints actually mounted on pages!)
 @property (nonatomic, assign) BOOL needsMedia;
 @property (nonatomic, assign) BOOL needsQuotas;
 @property (nonatomic, assign) BOOL needsWork;
@@ -170,8 +185,11 @@
 @property (nonatomic, assign) BOOL needsDiscord;
 @property (nonatomic, assign) BOOL needsDiscordChat;
 @property (nonatomic, assign) BOOL needsWeather;
+@property (nonatomic, strong) NSMutableSet *neededFeeds;
+@property (nonatomic, strong) NSMutableSet *inFlightFeeds;
+@property (nonatomic, strong) NSDictionary *feedPaths;
 
-// Timers & in-flight guards
+// Timers, UX automation, and in-flight guards
 @property (nonatomic, strong) NSTimer *tickTimer;
 @property (nonatomic, assign) NSInteger tickCounter;
 @property (nonatomic, assign) NSInteger consecutiveStateFailures;
@@ -187,7 +205,14 @@
 @property (nonatomic, assign) BOOL discordChatInFlight;
 @property (nonatomic, assign) BOOL approvalsInFlight;
 @property (nonatomic, assign) BOOL weatherInFlight;
+@property (nonatomic, assign) BOOL wallpaperInFlight;
+@property (nonatomic, assign) BOOL publicFeedsInFlight;
+@property (nonatomic, assign) BOOL failoverProbing;
 @property (nonatomic, assign) NSTimeInterval lastWeatherTs;
+@property (nonatomic, assign) NSTimeInterval lastPublicFeedsTs;
+@property (nonatomic, assign) NSTimeInterval lastUserTouchTs;
+@property (nonatomic, assign) NSTimeInterval lastAutoRotateTs;
+@property (nonatomic, assign) NSTimeInterval lastFailoverTs;
 @end
 
 @implementation PBDashboardViewController
@@ -199,6 +224,42 @@
         _snapshot = [[PBPanelSnapshot alloc] init];
         _pageViews = [NSMutableArray array];
         _allWidgets = [NSMutableArray array];
+        _neededFeeds = [NSMutableSet set];
+        _inFlightFeeds = [NSMutableSet set];
+        _feedPaths = @{
+            @"obs": @"/api/obs",
+            @"obsDeck": @"/api/controls/obs",
+            @"controls": @"/api/controls/state",
+            @"spotify": @"/api/controls/spotify/state",
+            @"spotifyLibrary": @"/api/controls/spotify/library",
+            @"spectrum": @"/api/spectrum",
+            @"lyrics": @"/api/lyrics",
+            @"docker": @"/api/docker",
+            @"ha": @"/api/ha/states",
+            @"mqtt": @"/api/mqtt/status",
+            @"clipboard": @"/api/clipboard",
+            @"steam": @"/api/steam",
+            @"steamLibrary": @"/api/steam/library",
+            @"calendar": @"/api/calendar",
+            @"slack": @"/api/slack",
+            @"mail": @"/api/mail",
+            @"trello": @"/api/trello",
+            @"gitea": @"/api/gitea",
+            @"githubStars": @"/api/github-stars",
+            @"websites": @"/api/websites",
+            @"feeds": @"/api/feeds",
+            @"stocks": @"/api/stocks",
+            @"guba": @"/api/guba",
+            @"jellyfin": @"/api/jellyfin",
+            @"bambu": @"/api/bambu",
+            @"klipper": @"/api/klipper",
+            @"octoprint": @"/api/octoprint",
+            @"batteries": @"/api/batteries",
+            @"computerTime": @"/api/computer-time",
+            @"llamaswap": @"/api/llamaswap"
+        };
+        _lastUserTouchTs = [NSDate timeIntervalSinceReferenceDate];
+        _lastAutoRotateTs = _lastUserTouchTs;
         if (computer) {
             _client = [[PBAgentClient alloc] initWithComputer:computer];
             _client.usbLink.delegate = self;
@@ -209,6 +270,7 @@
 }
 
 - (void)dealloc {
+    [self restoreScreenBrightness];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_tickTimer invalidate];
     [_client invalidate];
@@ -222,13 +284,31 @@
     [super viewDidLoad];
     self.view.backgroundColor = self.theme.backgroundColor;
 
+    _wallpaperView = [[UIImageView alloc] initWithFrame:CGRectZero];
+    _wallpaperView.contentMode = UIViewContentModeScaleAspectFill;
+    _wallpaperView.clipsToBounds = YES;
+    _wallpaperView.hidden = YES;
+    [self.view addSubview:_wallpaperView];
+
+    _wallpaperShade = [[UIView alloc] initWithFrame:CGRectZero];
+    _wallpaperShade.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.55f];
+    _wallpaperShade.hidden = YES;
+    [self.view addSubview:_wallpaperShade];
+
     _pagerView = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    _pagerView.backgroundColor = [UIColor clearColor];
     _pagerView.pagingEnabled = YES;
     _pagerView.showsHorizontalScrollIndicator = NO;
     _pagerView.showsVerticalScrollIndicator = NO;
     _pagerView.bounces = NO;
     _pagerView.delegate = self;
     [self.view addSubview:_pagerView];
+
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onLongPressOverview:)];
+    lp.minimumPressDuration = 0.75;
+    lp.cancelsTouchesInView = NO;
+    lp.delegate = self;
+    [_pagerView addGestureRecognizer:lp];
 
     _pageControl = [[UIPageControl alloc] initWithFrame:CGRectZero];
     _pageControl.hidesForSinglePage = YES;
@@ -240,11 +320,14 @@
     _pageTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     _pageTitleLabel.font = [PBTheme mediumFontOfSize:11.0f];
     _pageTitleLabel.textColor = self.theme.dimColor;
+    _pageTitleLabel.userInteractionEnabled = YES;
+    UITapGestureRecognizer *titleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openPageOverview)];
+    [_pageTitleLabel addGestureRecognizer:titleTap];
     [self.view addSubview:_pageTitleLabel];
 
     _optionsButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [_optionsButton setTitle:@"•••" forState:UIControlStateNormal];
-    [_optionsButton setTitleColor:[UIColor colorWithWhite:1.0f alpha:0.60f] forState:UIControlStateNormal];
+    [_optionsButton setTitleColor:[UIColor colorWithWhite:1.0f alpha:0.65f] forState:UIControlStateNormal];
     _optionsButton.titleLabel.font = [PBTheme boldFontOfSize:14.0f];
     _optionsButton.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.35f];
     _optionsButton.layer.cornerRadius = 14.0f;
@@ -262,10 +345,46 @@
     _offlineBanner.hidden = YES;
     [self.view addSubview:_offlineBanner];
 
+    _toastBanner = [[UILabel alloc] initWithFrame:CGRectZero];
+    _toastBanner.font = [PBTheme mediumFontOfSize:13.0f];
+    _toastBanner.textColor = [UIColor whiteColor];
+    _toastBanner.backgroundColor = [UIColor colorWithRed:18/255.0f green:26/255.0f blue:42/255.0f alpha:0.95f];
+    _toastBanner.textAlignment = NSTextAlignmentCenter;
+    _toastBanner.numberOfLines = 2;
+    _toastBanner.layer.cornerRadius = 10.0f;
+    _toastBanner.layer.borderWidth = 1.0f;
+    _toastBanner.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.18f].CGColor;
+    _toastBanner.clipsToBounds = YES;
+    _toastBanner.hidden = YES;
+    [self.view addSubview:_toastBanner];
+
     _approvalOverlay = [[PBApprovalOverlayView alloc] initWithFrame:CGRectZero];
     _approvalOverlay.delegate = self;
     [_approvalOverlay applyTheme:self.theme];
     [self.view addSubview:_approvalOverlay];
+
+    // Page overview overlay
+    _overviewOverlay = [[UIView alloc] initWithFrame:CGRectZero];
+    _overviewOverlay.backgroundColor = [UIColor colorWithWhite:0.02f alpha:0.90f];
+    _overviewOverlay.hidden = YES;
+    _overviewTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _overviewTitleLabel.text = @"Alle Seiten";
+    _overviewTitleLabel.font = [PBTheme boldFontOfSize:20.0f];
+    _overviewTitleLabel.textColor = [UIColor whiteColor];
+    [_overviewOverlay addSubview:_overviewTitleLabel];
+
+    _overviewCloseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_overviewCloseBtn setTitle:@"Schließen" forState:UIControlStateNormal];
+    [_overviewCloseBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _overviewCloseBtn.titleLabel.font = [PBTheme boldFontOfSize:14.0f];
+    _overviewCloseBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.12f];
+    _overviewCloseBtn.layer.cornerRadius = 8.0f;
+    [_overviewCloseBtn addTarget:self action:@selector(closePageOverview) forControlEvents:UIControlEventTouchUpInside];
+    [_overviewOverlay addSubview:_overviewCloseBtn];
+
+    _overviewScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    [_overviewOverlay addSubview:_overviewScroll];
+    [self.view addSubview:_overviewOverlay];
 
     // Night mode overlay
     _nightOverlay = [[UIView alloc] initWithFrame:CGRectZero];
@@ -287,20 +406,231 @@
     [_nightOverlay addSubview:_nightDateLabel];
     [self.view addSubview:_nightOverlay];
 
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(onDiscordActionCompleted) name:PBDiscordDidActNotification object:nil];
+    [nc addObserver:self selector:@selector(onRefreshFeedRequested:) name:PBRefreshFeedNotification object:nil];
+    [nc addObserver:self selector:@selector(onToastRequested:) name:PBWidgetToastNotification object:nil];
+    [nc addObserver:self selector:@selector(onNavigatePageRequested:) name:PBNavigateToPageNotification object:nil];
+    [nc addObserver:self selector:@selector(onSwitchPCRequested:) name:PBSwitchPCNotification object:nil];
+    [nc addObserver:self selector:@selector(onProcessKillRequested:) name:PBRequestProcessKillNotification object:nil];
+
     [self buildFallbackLayout];
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(onDiscordActionCompleted)
-                                                 name:@"PBDiscordDidActNotification"
-                                               object:nil];
     [self.client startUSB];
     [self startPolling];
 }
 
+#pragma mark - Widget Notifications & Actions
+
 - (void)onDiscordActionCompleted {
-    if (self.needsDiscord) {
-        [self fetchDiscord];
+    if (self.needsDiscord) [self fetchDiscord];
+}
+
+- (void)onRefreshFeedRequested:(NSNotification *)note {
+    NSString *feed = PBString(note.userInfo[@"feed"], @"");
+    if (feed.length == 0) return;
+    if ([feed isEqualToString:@"media"]) {
+        [self fetchMedia];
+    } else if ([feed isEqualToString:@"procs"]) {
+        [self fetchProcs];
+    } else if ([feed isEqualToString:@"obs"]) {
+        [self fetchFeedForKey:@"obs"];
+        [self fetchFeedForKey:@"obsDeck"];
+    } else if ([feed isEqualToString:@"spotify"]) {
+        [self fetchFeedForKey:@"spotify"];
+        if ([self.neededFeeds containsObject:@"spotifyLibrary"]) [self fetchFeedForKey:@"spotifyLibrary"];
+    } else {
+        [self fetchFeedForKey:feed];
     }
 }
+
+- (void)onToastRequested:(NSNotification *)note {
+    NSString *text = PBString(note.userInfo[@"text"], @"");
+    BOOL isErr = PBBool(note.userInfo[@"error"], NO);
+    [self showToast:text isError:isErr];
+}
+
+- (void)showToast:(NSString *)text isError:(BOOL)isError {
+    if (text.length == 0) return;
+    self.toastToken += 1;
+    NSInteger tok = self.toastToken;
+    self.toastBanner.text = text;
+    self.toastBanner.backgroundColor = isError
+        ? [UIColor colorWithRed:125/255.0f green:24/255.0f blue:24/255.0f alpha:0.95f]
+        : [UIColor colorWithRed:18/255.0f green:28/255.0f blue:46/255.0f alpha:0.95f];
+    self.toastBanner.layer.borderColor = (isError ? self.theme.errColor : self.theme.accentColor).CGColor;
+    self.toastBanner.hidden = NO;
+    self.toastBanner.alpha = 1.0f;
+    [self.view bringSubviewToFront:self.toastBanner];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        PBDashboardViewController *s = weakSelf;
+        if (!s || s.toastToken != tok) return;
+        [UIView animateWithDuration:0.25 animations:^{
+            s.toastBanner.alpha = 0.0f;
+        } completion:^(BOOL finished) {
+            if (s.toastToken == tok) s.toastBanner.hidden = YES;
+        }];
+    });
+}
+
+- (void)onNavigatePageRequested:(NSNotification *)note {
+    self.lastUserTouchTs = [NSDate timeIntervalSinceReferenceDate];
+    NSNumber *idxNum = PBNumber(note.userInfo[@"index"]);
+    if (idxNum) {
+        [self navigateToPageIndex:idxNum.integerValue animated:YES];
+        return;
+    }
+    NSString *pid = PBString(note.userInfo[@"pageId"], @"");
+    if (pid.length > 0) {
+        [self navigateToPageIdentifier:pid animated:YES];
+    }
+}
+
+- (void)navigateToPageIndex:(NSInteger)index animated:(BOOL)animated {
+    if (self.pageViews.count == 0) return;
+    NSInteger clamped = MAX(0, MIN((NSInteger)self.pageViews.count - 1, index));
+    self.pageControl.currentPage = clamped;
+    self.snapshot.currentPageIndex = clamped;
+    [self scrollToPage:clamped animated:animated];
+    [self updatePageTitle];
+    [self broadcastSnapshot];
+}
+
+- (void)navigateToPageIdentifier:(NSString *)pageRef animated:(BOOL)animated {
+    if (pageRef.length == 0 || self.pageViews.count == 0) return;
+    for (NSUInteger i = 0; i < self.pageViews.count; i++) {
+        PBGridPageView *pv = self.pageViews[i];
+        if ([pv.pageId isEqualToString:pageRef] || [[pv.pageTitle lowercaseString] isEqualToString:[pageRef lowercaseString]]) {
+            [self navigateToPageIndex:(NSInteger)i animated:animated];
+            return;
+        }
+    }
+    // 1-based numeric index fallback (used by /api/goto/2)
+    NSInteger num = [pageRef integerValue];
+    if (num >= 1 && (NSUInteger)num <= self.pageViews.count) {
+        [self navigateToPageIndex:(num - 1) animated:animated];
+    }
+}
+
+- (void)onSwitchPCRequested:(NSNotification *)note {
+    NSString *cid = PBString(note.userInfo[@"id"], @"");
+    if (cid.length == 0) return;
+    for (PBPairedComputer *pc in [PBPairingStore sharedStore].computers) {
+        if ([pc.identifier isEqualToString:cid]) {
+            [[PBPairingStore sharedStore] selectComputerWithID:pc.identifier];
+            [self switchToComputer:pc];
+            [self.delegate dashboardDidSwitchToComputer:pc];
+            [self showToast:[NSString stringWithFormat:@"Gewechselt zu %@", pc.name] isError:NO];
+            return;
+        }
+    }
+}
+
+- (void)onProcessKillRequested:(NSNotification *)note {
+    NSString *procName = PBString(note.userInfo[@"name"], @"");
+    NSString *title = PBString(note.userInfo[@"title"], procName);
+    if (procName.length == 0) return;
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Prozess beenden?"
+                                                                   message:[NSString stringWithFormat:@"\"%@\" (%@) auf dem PC wirklich beenden?", title, procName]
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Abbrechen" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Beenden" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        PBDashboardViewController *s = weakSelf;
+        if (!s) return;
+        NSString *path = [NSString stringWithFormat:@"/api/procs/kill?name=%@", PBPercentEncodeQueryValue(procName)];
+        [s.client postJSON:path body:nil completion:^(NSInteger status, id json, NSError *err) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (status == 200) {
+                    [s showToast:[NSString stringWithFormat:@"%@ beendet", title] isError:NO];
+                    [s fetchProcs];
+                } else {
+                    NSString *msg = PBString(PBDict(json)[@"error"], @"Prozess konnte nicht beendet werden");
+                    [s showToast:msg isError:YES];
+                }
+            });
+        }];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark - Page Overview Modal
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    UIView *v = touch.view;
+    while (v && v != self.pagerView) {
+        if ([v isKindOfClass:[UIControl class]] || [v isKindOfClass:[UITableView class]]) return NO;
+        NSString *cls = NSStringFromClass([v class]);
+        if ([cls isEqualToString:@"PBTrackpadWidgetView"]) return NO;
+        v = v.superview;
+    }
+    return YES;
+}
+
+- (void)onLongPressOverview:(UILongPressGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        [self openPageOverview];
+    }
+}
+
+- (void)openPageOverview {
+    if (self.pageViews.count == 0) return;
+    for (UIView *v in self.overviewScroll.subviews) [v removeFromSuperview];
+
+    CGRect bounds = self.view.bounds;
+    CGFloat w = bounds.size.width;
+    CGFloat pad = 20.0f;
+    CGFloat gap = 14.0f;
+    NSInteger cols = (w >= 700.0f) ? 3 : 2;
+    CGFloat cardW = (w - pad * 2.0f - gap * (cols - 1)) / (CGFloat)cols;
+    CGFloat cardH = 92.0f;
+
+    NSInteger cur = self.pageControl.currentPage;
+    for (NSUInteger i = 0; i < self.pageViews.count; i++) {
+        PBGridPageView *pv = self.pageViews[i];
+        NSInteger col = (NSInteger)(i % (NSUInteger)cols);
+        NSInteger row = (NSInteger)(i / (NSUInteger)cols);
+        BOOL isActive = ((NSInteger)i == cur);
+
+        UIButton *card = [UIButton buttonWithType:UIButtonTypeCustom];
+        card.tag = (NSInteger)i;
+        card.frame = CGRectMake(pad + col * (cardW + gap), pad + row * (cardH + gap), cardW, cardH);
+        card.backgroundColor = isActive ? [self.theme.accentColor colorWithAlphaComponent:0.25f] : self.theme.cardColor;
+        card.layer.cornerRadius = 12.0f;
+        card.layer.borderWidth = isActive ? 2.0f : 1.0f;
+        card.layer.borderColor = (isActive ? self.theme.accentColor : self.theme.borderColor).CGColor;
+        card.titleLabel.numberOfLines = 2;
+        card.titleLabel.textAlignment = NSTextAlignmentCenter;
+        card.titleLabel.font = [PBTheme boldFontOfSize:15.0f];
+        NSString *label = [NSString stringWithFormat:@"%lu. %@\n(%lu Widgets)",
+                           (unsigned long)(i + 1),
+                           pv.pageTitle ?: pv.pageId,
+                           (unsigned long)pv.widgetViews.count];
+        [card setTitle:label forState:UIControlStateNormal];
+        [card setTitleColor:self.theme.textColor forState:UIControlStateNormal];
+        [card addTarget:self action:@selector(onPickOverviewPage:) forControlEvents:UIControlEventTouchUpInside];
+        [self.overviewScroll addSubview:card];
+    }
+
+    NSInteger totalRows = (NSInteger)((self.pageViews.count + (NSUInteger)cols - 1) / (NSUInteger)cols);
+    self.overviewScroll.contentSize = CGSizeMake(w, pad * 2.0f + totalRows * (cardH + gap));
+    self.overviewOverlay.hidden = NO;
+    [self.view bringSubviewToFront:self.overviewOverlay];
+}
+
+- (void)onPickOverviewPage:(UIButton *)sender {
+    self.lastUserTouchTs = [NSDate timeIntervalSinceReferenceDate];
+    [self navigateToPageIndex:sender.tag animated:YES];
+    [self closePageOverview];
+}
+
+- (void)closePageOverview {
+    self.overviewOverlay.hidden = YES;
+}
+
+#pragma mark - Lifecycle & Switching
 
 - (void)switchToComputer:(PBPairedComputer *)computer {
     [self stopPolling];
@@ -312,9 +642,18 @@
     self.snapshot.hostName = computer.name;
     self.loadedConfigVersion = nil;
     self.lastLayoutKey = nil;
+    self.loadedWallpaperRev = nil;
+    self.lastPushVersion = nil;
+    self.hasEventSeq = NO;
+    self.lastEventSeq = 0;
     self.lastWeatherTs = 0;
+    self.lastPublicFeedsTs = 0;
     self.consecutiveStateFailures = 0;
     self.offlineBanner.hidden = YES;
+    self.wallpaperView.image = nil;
+    self.wallpaperView.hidden = YES;
+    self.wallpaperShade.hidden = YES;
+    [self.inFlightFeeds removeAllObjects];
 
     [self buildFallbackLayout];
     [self.client startUSB];
@@ -323,24 +662,30 @@
 
 - (void)applicationDidBecomeActive {
     self.consecutiveStateFailures = 0;
+    self.lastUserTouchTs = [NSDate timeIntervalSinceReferenceDate];
     [self.client startUSB];
     [self startPolling];
 }
 
 - (void)applicationWillResignActive {
+    [self restoreScreenBrightness];
     [self stopPolling];
     [self.client stopUSB];
 }
 
 - (void)didReceiveMemoryWarning {
     [super didReceiveMemoryWarning];
-    // Free cached cover art & trim history on 512 MB RAM iPad mini 1
+    // Aggressively free cached images & metric history on 512 MB RAM iPad mini 1
     self.snapshot.albumArt = nil;
     self.snapshot.albumArtId = -1;
+    self.wallpaperView.image = nil;
+    self.wallpaperView.hidden = YES;
+    self.wallpaperShade.hidden = YES;
+    self.loadedWallpaperRev = nil;
     [self.snapshot.metricHistory removeAllObjects];
 }
 
-#pragma mark - Layout Construction
+#pragma mark - Layout Construction & Recursive Feed Discovery
 
 - (NSDictionary *)fallbackConfig {
     return @{
@@ -364,10 +709,125 @@
 }
 
 - (void)buildFallbackLayout {
-    [self applyConfig:[self fallbackConfig] version:nil];
+    [self applyConfig:[self fallbackConfig] version:nil wallpaperRev:nil];
 }
 
-- (void)applyConfig:(NSDictionary *)cfg version:(NSString *)version {
+- (void)registerFeedsForWidgetSpec:(NSDictionary *)w {
+    if (!w) return;
+    NSString *t = [PBString(w[@"type"], @"") lowercaseString];
+    NSDictionary *opts = PBDict(w[@"options"]);
+
+    if ([t isEqualToString:@"stack"]) {
+        NSArray *children = PBArray(opts[@"items"]) ?: PBArray(opts[@"widgets"]) ?: @[];
+        for (id child in children) {
+            NSDictionary *cd = PBDict(child);
+            if (cd && ![[PBString(cd[@"type"], @"") lowercaseString] isEqualToString:@"stack"]) {
+                [self registerFeedsForWidgetSpec:cd];
+            }
+        }
+        return;
+    }
+
+    if ([t isEqualToString:@"media"] || [t isEqualToString:@"media-remote"] || [t isEqualToString:@"media-seek"]) self.needsMedia = YES;
+    if ([t isEqualToString:@"quotas"] || [t isEqualToString:@"quotaring"] || [t isEqualToString:@"codexbar"]) self.needsQuotas = YES;
+    if ([t isEqualToString:@"sessions"] || [t isEqualToString:@"github"] || [t isEqualToString:@"hermes-office"]) self.needsWork = YES;
+    if ([t isEqualToString:@"processes"] || [t isEqualToString:@"topprocs"]) self.needsProcs = YES;
+    if ([t isEqualToString:@"push"] || [t isEqualToString:@"inbox"]) self.needsPush = YES;
+    if ([t isEqualToString:@"discord"] || [t isEqualToString:@"discord-bar"] || [t isEqualToString:@"discord-controls"] || [t isEqualToString:@"discord-pings"] || [t isEqualToString:@"discord-chat"]) {
+        self.needsDiscord = YES;
+        if ([t isEqualToString:@"discord-chat"]) self.needsDiscordChat = YES;
+    }
+    if ([t isEqualToString:@"forecast"] || [t isEqualToString:@"weather"] || [t isEqualToString:@"air"] || [t isEqualToString:@"sun"]
+        || ([t isEqualToString:@"clock"] && PBBool(opts[@"weather"], YES))) {
+        self.needsWeather = YES;
+    }
+
+    if ([t isEqualToString:@"obs"] || [t hasPrefix:@"obs-"]) {
+        [self.neededFeeds addObject:@"obs"];
+        [self.neededFeeds addObject:@"obsDeck"];
+    } else if ([t isEqualToString:@"spectrum"]) {
+        [self.neededFeeds addObject:@"spectrum"];
+    } else if ([t isEqualToString:@"lyrics"]) {
+        [self.neededFeeds addObject:@"lyrics"];
+        self.needsMedia = YES;
+    } else if ([t isEqualToString:@"docker"]) {
+        [self.neededFeeds addObject:@"docker"];
+    } else if ([t isEqualToString:@"ha"] || [t isEqualToString:@"hadash"] || [t isEqualToString:@"ha-voice"]) {
+        [self.neededFeeds addObject:@"ha"];
+    } else if ([t isEqualToString:@"mqtt"]) {
+        [self.neededFeeds addObject:@"mqtt"];
+    } else if ([t isEqualToString:@"clipboard"]) {
+        [self.neededFeeds addObject:@"clipboard"];
+    } else if ([t isEqualToString:@"steam"] || [t isEqualToString:@"steam-activity"]) {
+        [self.neededFeeds addObject:@"steam"];
+    } else if ([t isEqualToString:@"steam-library"]) {
+        [self.neededFeeds addObject:@"steamLibrary"];
+    } else if ([t isEqualToString:@"agenda"] || [t isEqualToString:@"nextup"] || [t isEqualToString:@"calendar"]) {
+        [self.neededFeeds addObject:@"calendar"];
+    } else if ([t isEqualToString:@"slack"]) {
+        [self.neededFeeds addObject:@"slack"];
+    } else if ([t isEqualToString:@"mail"]) {
+        [self.neededFeeds addObject:@"mail"];
+    } else if ([t isEqualToString:@"trello"]) {
+        [self.neededFeeds addObject:@"trello"];
+    } else if ([t isEqualToString:@"gitea"]) {
+        [self.neededFeeds addObject:@"gitea"];
+    } else if ([t isEqualToString:@"github-stars"]) {
+        [self.neededFeeds addObject:@"githubStars"];
+    } else if ([t isEqualToString:@"websites"]) {
+        [self.neededFeeds addObject:@"websites"];
+    } else if ([t isEqualToString:@"feeds"]) {
+        [self.neededFeeds addObject:@"feeds"];
+    } else if ([t isEqualToString:@"stocks"]) {
+        [self.neededFeeds addObject:@"stocks"];
+    } else if ([t isEqualToString:@"guba"]) {
+        [self.neededFeeds addObject:@"guba"];
+    } else if ([t isEqualToString:@"jellyfin"]) {
+        [self.neededFeeds addObject:@"jellyfin"];
+    } else if ([t isEqualToString:@"bambu"]) {
+        [self.neededFeeds addObject:@"bambu"];
+    } else if ([t isEqualToString:@"klipper"]) {
+        [self.neededFeeds addObject:@"klipper"];
+    } else if ([t isEqualToString:@"octoprint"]) {
+        [self.neededFeeds addObject:@"octoprint"];
+    } else if ([t isEqualToString:@"batteries"]) {
+        [self.neededFeeds addObject:@"batteries"];
+    } else if ([t isEqualToString:@"computer-time"] || [t isEqualToString:@"focushistory"]) {
+        [self.neededFeeds addObject:@"computerTime"];
+    } else if ([t isEqualToString:@"llama-swap"]) {
+        [self.neededFeeds addObject:@"llamaswap"];
+    } else if ([t isEqualToString:@"crypto"] || [t isEqualToString:@"exchange"] || [t isEqualToString:@"hackernews"]) {
+        [self.neededFeeds addObject:t];
+    }
+
+    static NSSet *deckTypes = nil;
+    if (!deckTypes) {
+        deckTypes = [NSSet setWithArray:@[
+            @"audio-mixer", @"app-volume", @"device-volume", @"audio-outputs", @"audio-inputs",
+            @"audio-profiles", @"audio-routing", @"audio-balance", @"audio-ducking", @"audio-meter",
+            @"equalizer", @"external-mixer", @"microphone", @"mics-camera-off", @"panic-mute", @"push-to-talk",
+            @"brightness", @"power-controls", @"power-plans", @"system-keys", @"desktops",
+            @"window-layouts", @"display-profiles", @"hotkeys", @"macro-pad", @"script-pad",
+            @"snippets", @"midi-pad", @"osc-pad", @"soundboard", @"presentation", @"focus-profile",
+            @"meeting-controls", @"meeting-status", @"meeting-timer", @"meeting-profile",
+            @"task-runner", @"dev-servers", @"services", @"project-launcher", @"workflow-runner",
+            @"apps", @"app-console", @"radio", @"playlists", @"media-favorites", @"media-modes",
+            @"media-queue", @"media-sources", @"media-sleep", @"spotify-library", @"plex-playlists", @"plex-queue"
+        ]];
+    }
+    if ([deckTypes containsObject:t]) {
+        [self.neededFeeds addObject:@"controls"];
+        if ([t isEqualToString:@"media-modes"] || [t isEqualToString:@"media-queue"] || [t isEqualToString:@"media-favorites"]
+            || [t isEqualToString:@"spotify-library"] || [t isEqualToString:@"playlists"]) {
+            [self.neededFeeds addObject:@"spotify"];
+            if ([t isEqualToString:@"spotify-library"] || [t isEqualToString:@"playlists"]) {
+                [self.neededFeeds addObject:@"spotifyLibrary"];
+            }
+        }
+    }
+}
+
+- (void)applyConfig:(NSDictionary *)cfg version:(NSString *)version wallpaperRev:(NSString *)wallRev {
     if (!cfg) return;
     self.snapshot.config = cfg;
     if (version) self.loadedConfigVersion = version;
@@ -382,6 +842,14 @@
     self.pageControl.currentPageIndicatorTintColor = self.theme.accentColor;
     [self.approvalOverlay applyTheme:self.theme];
 
+    // Update wallpaper dim shade & trigger fetch if revision changed
+    NSDictionary *wpCfg = PBDict(display[@"wallpaper"]);
+    double dim = PBDouble(wpCfg[@"dim"], 0.55);
+    if (dim > 1.0) dim = dim / 100.0;
+    dim = MAX(0.0, MIN(0.92, dim));
+    self.wallpaperShade.backgroundColor = [UIColor colorWithWhite:0.0f alpha:(CGFloat)dim];
+    [self maybeFetchWallpaperWithRevision:wallRev];
+
     NSArray *rawPages = PBArray(cfg[@"pages"]) ?: @[];
     NSMutableArray *enabledPages = [NSMutableArray array];
     for (id item in rawPages) {
@@ -394,6 +862,7 @@
     if (enabledPages.count == 0) {
         enabledPages = [NSMutableArray arrayWithArray:PBArray([self fallbackConfig][@"pages"])];
     }
+    self.snapshot.pages = enabledPages;
 
     NSData *keyData = [NSJSONSerialization dataWithJSONObject:@[ enabledPages, themeName, accent ?: @"", @(tabletRows) ] options:0 error:nil];
     NSString *newKey = keyData ? [[NSString alloc] initWithData:keyData encoding:NSUTF8StringEncoding] : @"";
@@ -403,7 +872,6 @@
     }
     self.lastLayoutKey = newKey;
 
-    // Remember current page ID across config reloads
     NSString *prevPageId = nil;
     NSInteger curIdx = self.pageControl.currentPage;
     if (curIdx >= 0 && (NSUInteger)curIdx < self.pageViews.count) {
@@ -422,6 +890,7 @@
     self.needsDiscord = NO;
     self.needsDiscordChat = NO;
     self.needsWeather = NO;
+    [self.neededFeeds removeAllObjects];
 
     NSInteger targetIndex = 0;
     for (NSUInteger pi = 0; pi < enabledPages.count; pi++) {
@@ -438,19 +907,7 @@
         for (id wObj in PBArray(p[@"widgets"])) {
             NSDictionary *w = PBDict(wObj);
             if (!w) continue;
-            NSString *t = [PBString(w[@"type"], @"") lowercaseString];
-            if ([t isEqualToString:@"media"] || [t isEqualToString:@"media-remote"]) self.needsMedia = YES;
-            if ([t isEqualToString:@"quotas"] || [t isEqualToString:@"quotaring"]) self.needsQuotas = YES;
-            if ([t isEqualToString:@"sessions"] || [t isEqualToString:@"github"]) self.needsWork = YES;
-            if ([t isEqualToString:@"processes"] || [t isEqualToString:@"topprocs"]) self.needsProcs = YES;
-            if ([t isEqualToString:@"push"] || [t isEqualToString:@"inbox"]) self.needsPush = YES;
-            if ([t isEqualToString:@"discord"] || [t isEqualToString:@"discord-bar"] || [t isEqualToString:@"discord-controls"] || [t isEqualToString:@"discord-pings"] || [t isEqualToString:@"discord-chat"]) {
-                self.needsDiscord = YES;
-                if ([t isEqualToString:@"discord-chat"]) self.needsDiscordChat = YES;
-            }
-            if ([t isEqualToString:@"forecast"] || ([t isEqualToString:@"clock"] && PBBool(PBDict(w[@"options"])[@"weather"], YES))) {
-                self.needsWeather = YES;
-            }
+            [self registerFeedsForWidgetSpec:w];
 
             PBWidgetCardView *card = [PBWidgetCardView widgetViewForSpec:w pageId:pId theme:self.theme client:self.client];
             [pageView addSubview:card];
@@ -465,12 +922,13 @@
 
     self.pageControl.numberOfPages = (NSInteger)self.pageViews.count;
     self.pageControl.currentPage = MIN(targetIndex, MAX(0, (NSInteger)self.pageViews.count - 1));
+    self.snapshot.currentPageIndex = self.pageControl.currentPage;
     [self updatePageTitle];
     [self viewDidLayoutSubviews];
     [self scrollToPage:self.pageControl.currentPage animated:NO];
     [self broadcastSnapshot];
 
-    // Trigger immediate data fetches for newly needed feeds
+    // Kick off immediate fetch for all mounted feeds
     if (self.needsMedia) [self fetchMedia];
     if (self.needsQuotas) [self fetchQuotas];
     if (self.needsWork) [self fetchWork];
@@ -479,12 +937,19 @@
     if (self.needsDiscord) [self fetchDiscord];
     if (self.needsDiscordChat) [self fetchDiscordChat];
     if (self.needsWeather) [self fetchWeatherIfDue:YES];
+    for (NSString *fk in self.neededFeeds) {
+        if (self.feedPaths[fk]) [self fetchFeedForKey:fk];
+    }
+    [self fetchPublicFeedsIfDue:YES];
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     CGFloat w = self.view.bounds.size.width;
     CGFloat h = self.view.bounds.size.height;
+
+    self.wallpaperView.frame = self.view.bounds;
+    self.wallpaperShade.frame = self.view.bounds;
 
     self.pagerView.frame = self.view.bounds;
     self.pagerView.contentSize = CGSizeMake(w * MAX(1, (NSInteger)self.pageViews.count), h);
@@ -498,8 +963,16 @@
     self.pageControl.frame = CGRectMake(60.0f, h - 22.0f, w - 120.0f, 18.0f);
     self.pageTitleLabel.frame = CGRectMake(16.0f, h - 21.0f, 180.0f, 16.0f);
     self.optionsButton.frame = CGRectMake(w - 46.0f, 8.0f, 36.0f, 28.0f);
-    self.offlineBanner.frame = CGRectMake((w - MIN(340.0f, w - 40.0f)) * 0.5f, 10.0f, MIN(340.0f, w - 40.0f), 28.0f);
+
+    CGFloat bannerW = MIN(360.0f, w - 40.0f);
+    self.offlineBanner.frame = CGRectMake((w - bannerW) * 0.5f, 10.0f, bannerW, 28.0f);
+    self.toastBanner.frame = CGRectMake((w - MIN(440.0f, w - 48.0f)) * 0.5f, 44.0f, MIN(440.0f, w - 48.0f), 38.0f);
     self.approvalOverlay.frame = self.view.bounds;
+
+    self.overviewOverlay.frame = self.view.bounds;
+    self.overviewTitleLabel.frame = CGRectMake(24.0f, 18.0f, w - 140.0f, 32.0f);
+    self.overviewCloseBtn.frame = CGRectMake(w - 114.0f, 18.0f, 94.0f, 32.0f);
+    self.overviewScroll.frame = CGRectMake(0, 62.0f, w, MAX(40.0f, h - 62.0f));
 
     self.nightOverlay.frame = self.view.bounds;
     self.nightClockLabel.frame = CGRectMake(20.0f, h * 0.34f, w - 40.0f, 110.0f);
@@ -513,8 +986,15 @@
 }
 
 - (void)onPageControlChanged:(UIPageControl *)sender {
+    self.lastUserTouchTs = [NSDate timeIntervalSinceReferenceDate];
+    self.snapshot.currentPageIndex = sender.currentPage;
     [self scrollToPage:sender.currentPage animated:YES];
     [self updatePageTitle];
+    [self broadcastSnapshot];
+}
+
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+    self.lastUserTouchTs = [NSDate timeIntervalSinceReferenceDate];
 }
 
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
@@ -531,7 +1011,10 @@
     NSInteger page = (NSInteger)llround(self.pagerView.contentOffset.x / w);
     page = MAX(0, MIN((NSInteger)self.pageViews.count - 1, page));
     self.pageControl.currentPage = page;
+    self.snapshot.currentPageIndex = page;
+    self.lastUserTouchTs = [NSDate timeIntervalSinceReferenceDate];
     [self updatePageTitle];
+    [self broadcastSnapshot];
 }
 
 - (void)updatePageTitle {
@@ -543,7 +1026,7 @@
     }
 }
 
-#pragma mark - Polling Engine (1-second heartbeat, adaptive endpoint rates)
+#pragma mark - Polling Engine (1-second heartbeat, lazy per-widget intervals)
 
 - (void)startPolling {
     if (self.tickTimer) return;
@@ -556,11 +1039,22 @@
     [self fetchConfig];
     [self fetchState];
     [self fetchApprovals];
+    [self reportBatteryTelemetry];
 }
 
 - (void)stopPolling {
     [self.tickTimer invalidate];
     self.tickTimer = nil;
+}
+
+- (BOOL)isCurrentPageShowingWidgetType:(NSString *)widgetType {
+    NSInteger idx = self.pageControl.currentPage;
+    if (idx < 0 || (NSUInteger)idx >= self.pageViews.count) return NO;
+    PBGridPageView *pv = self.pageViews[(NSUInteger)idx];
+    for (NSDictionary *sp in pv.widgetSpecs) {
+        if ([[PBString(sp[@"type"], @"") lowercaseString] isEqualToString:widgetType]) return YES;
+    }
+    return NO;
 }
 
 - (void)onTickSecond {
@@ -571,39 +1065,86 @@
     }
     [self.approvalOverlay tickSecond];
     [self updateNightOverlay];
+    [self handlePageAutomation];
 
-    // 1 s: /api/state
+    // 1 s: /api/state (and spectrum if visible on current page!)
     [self fetchState];
+    if ([self.neededFeeds containsObject:@"spectrum"] && [self isCurrentPageShowingWidgetType:@"spectrum"]) {
+        [self fetchFeedForKey:@"spectrum"];
+    }
 
     // 2 s: /api/approvals & /api/discord
     if (self.tickCounter % 2 == 0) {
         [self fetchApprovals];
         if (self.needsDiscord) [self fetchDiscord];
     }
+    // 3 s: interactive real-time controls (OBS, Control Deck, Spotify, Lyrics)
+    if (self.tickCounter % 3 == 0) {
+        NSArray *fast = @[ @"obs", @"obsDeck", @"controls", @"spotify", @"lyrics" ];
+        for (NSString *k in fast) {
+            if ([self.neededFeeds containsObject:k]) [self fetchFeedForKey:k];
+        }
+    }
     // 4 s: /api/media
     if (self.needsMedia && (self.tickCounter % 4 == 0)) {
         [self fetchMedia];
     }
-    // 5 s: /api/procs & /api/discord/chat
+    // 5 s: /api/procs, /api/discord/chat, Docker, Home Assistant, MQTT, Clipboard
     if (self.tickCounter % 5 == 0) {
         if (self.needsProcs) [self fetchProcs];
         if (self.needsDiscordChat) [self fetchDiscordChat];
+        NSArray *med = @[ @"docker", @"ha", @"mqtt", @"clipboard" ];
+        for (NSString *k in med) {
+            if ([self.neededFeeds containsObject:k]) [self fetchFeedForKey:k];
+        }
     }
     // 8 s: /api/work
     if (self.needsWork && (self.tickCounter % 8 == 0)) {
         [self fetchWork];
     }
-    // 15 s: /api/push
-    if (self.needsPush && (self.tickCounter % 15 == 0)) {
-        [self fetchPush];
+    // 15 s: /api/push + homelab, 3D printers, Jellyfin, Steam, llama-swap, Spotify library
+    if (self.tickCounter % 15 == 0) {
+        if (self.needsPush) [self fetchPush];
+        NSArray *slow15 = @[ @"steam", @"steamLibrary", @"jellyfin", @"bambu", @"klipper", @"octoprint", @"llamaswap", @"batteries", @"spotifyLibrary" ];
+        for (NSString *k in slow15) {
+            if ([self.neededFeeds containsObject:k]) [self fetchFeedForKey:k];
+        }
     }
-    // 30 s: /api/quotas
-    if (self.needsQuotas && (self.tickCounter % 30 == 0)) {
-        [self fetchQuotas];
+    // 30 s: /api/quotas + Calendar, Slack, Mail, Trello, Gitea, GitHub Stars, Websites, Feeds, Stocks, Guba, Computer Time
+    if (self.tickCounter % 30 == 0) {
+        if (self.needsQuotas) [self fetchQuotas];
+        NSArray *slow30 = @[ @"calendar", @"slack", @"mail", @"trello", @"gitea", @"githubStars", @"websites", @"feeds", @"stocks", @"guba", @"computerTime" ];
+        for (NSString *k in slow30) {
+            if ([self.neededFeeds containsObject:k]) [self fetchFeedForKey:k];
+        }
     }
-    // 60 s: check weather refresh (every 10 min)
-    if (self.needsWeather && (self.tickCounter % 60 == 0)) {
-        [self fetchWeatherIfDue:NO];
+    // 60 s: Weather, Public feeds (Crypto/FX/HN), iPad battery report to PC
+    if (self.tickCounter % 60 == 0) {
+        if (self.needsWeather) [self fetchWeatherIfDue:NO];
+        [self fetchPublicFeedsIfDue:NO];
+        [self reportBatteryTelemetry];
+    }
+}
+
+- (void)handlePageAutomation {
+    if (!self.nightOverlay.hidden || !self.overviewOverlay.hidden || !self.approvalOverlay.hidden) return;
+    NSDictionary *disp = PBDict(self.snapshot.config[@"display"]);
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval idle = now - self.lastUserTouchTs;
+
+    double idleReturn = PBDouble(disp[@"idleReturnSec"], 0.0);
+    if (idleReturn >= 10.0 && idle >= idleReturn && self.pageControl.currentPage != 0) {
+        self.lastUserTouchTs = now;
+        [self navigateToPageIndex:0 animated:YES];
+        return;
+    }
+
+    BOOL rotOn = PBBool(disp[@"rotationEnabled"], NO);
+    double rotSec = MAX(5.0, PBDouble(disp[@"rotationSec"], 30.0));
+    if (rotOn && self.pageViews.count > 1 && idle >= rotSec && (now - self.lastAutoRotateTs) >= rotSec) {
+        self.lastAutoRotateTs = now;
+        NSInteger next = (self.pageControl.currentPage + 1) % (NSInteger)self.pageViews.count;
+        [self navigateToPageIndex:next animated:YES];
     }
 }
 
@@ -611,6 +1152,41 @@
     for (PBWidgetCardView *w in self.allWidgets) {
         [w updateWithSnapshot:self.snapshot];
     }
+}
+
+#pragma mark - Generic & Core Agent Endpoints
+
+- (void)fetchFeedForKey:(NSString *)key {
+    NSString *path = self.feedPaths[key];
+    if (path.length == 0 || !self.client) return;
+    if ([self.inFlightFeeds containsObject:key]) return;
+    [self.inFlightFeeds addObject:key];
+
+    __weak typeof(self) weakSelf = self;
+    [self.client getJSON:path completion:^(NSInteger status, id json, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PBDashboardViewController *s = weakSelf;
+            if (!s) return;
+            [s.inFlightFeeds removeObject:key];
+            if (status == 200 && json) {
+                if ([key isEqualToString:@"spotifyLibrary"]) {
+                    NSMutableDictionary *merged = [NSMutableDictionary dictionaryWithDictionary:PBDict(s.snapshot.feeds[@"spotify"]) ?: @{}];
+                    NSDictionary *lib = PBDict(json);
+                    if (lib[@"playlists"]) merged[@"playlists"] = lib[@"playlists"];
+                    else if (lib[@"items"]) merged[@"playlists"] = lib[@"items"];
+                    s.snapshot.feeds[@"spotify"] = merged;
+                } else if ([key isEqualToString:@"spotify"]) {
+                    NSMutableDictionary *merged = [NSMutableDictionary dictionaryWithDictionary:PBDict(s.snapshot.feeds[@"spotify"]) ?: @{}];
+                    NSDictionary *st = PBDict(json);
+                    if (st) [merged addEntriesFromDictionary:st];
+                    s.snapshot.feeds[@"spotify"] = merged;
+                } else {
+                    s.snapshot.feeds[key] = json;
+                }
+                [s broadcastSnapshot];
+            }
+        });
+    }];
 }
 
 - (void)fetchConfig {
@@ -625,7 +1201,42 @@
             NSDictionary *root = PBDict(json);
             NSDictionary *cfg = PBDict(root[@"config"]);
             if (status == 200 && cfg) {
-                [s applyConfig:cfg version:PBString(root[@"version"], nil)];
+                NSString *wallRev = PBString(root[@"wallpaper"], nil);
+                [s applyConfig:cfg version:PBString(root[@"version"], nil) wallpaperRev:wallRev];
+            }
+        });
+    }];
+}
+
+- (void)maybeFetchWallpaperWithRevision:(NSString *)rev {
+    if (!self.client || self.wallpaperInFlight) return;
+    if (rev.length == 0 || [rev isEqualToString:@"0"]) {
+        self.wallpaperView.image = nil;
+        self.wallpaperView.hidden = YES;
+        self.wallpaperShade.hidden = YES;
+        self.loadedWallpaperRev = nil;
+        return;
+    }
+    if ([rev isEqualToString:self.loadedWallpaperRev] && self.wallpaperView.image) return;
+    self.wallpaperInFlight = YES;
+    NSString *path = [NSString stringWithFormat:@"/api/wallpaper?v=%@", PBPercentEncodeQueryValue(rev)];
+    __weak typeof(self) weakSelf = self;
+    [self.client getData:path completion:^(NSInteger status, NSString *ct, NSData *data, NSError *err) {
+        UIImage *img = (status == 200) ? [PBWidgetCardView downscaledImageFromData:data maxDimension:1024.0f] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PBDashboardViewController *s = weakSelf;
+            if (!s) return;
+            s.wallpaperInFlight = NO;
+            if (img) {
+                s.loadedWallpaperRev = rev;
+                s.wallpaperView.image = img;
+                s.wallpaperView.hidden = NO;
+                s.wallpaperShade.hidden = NO;
+            } else if (status == 404) {
+                s.loadedWallpaperRev = nil;
+                s.wallpaperView.image = nil;
+                s.wallpaperView.hidden = YES;
+                s.wallpaperShade.hidden = YES;
             }
         });
     }];
@@ -634,8 +1245,11 @@
 - (void)fetchState {
     if (self.stateInFlight || !self.client) return;
     self.stateInFlight = YES;
+    NSString *path = self.hasEventSeq
+        ? [NSString stringWithFormat:@"/api/state?ev=%lld", self.lastEventSeq]
+        : @"/api/state";
     __weak typeof(self) weakSelf = self;
-    [self.client getJSON:@"/api/state" completion:^(NSInteger status, id json, NSError *err) {
+    [self.client getJSON:path completion:^(NSInteger status, id json, NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
             PBDashboardViewController *s = weakSelf;
             if (!s) return;
@@ -657,7 +1271,23 @@
                     [s fetchConfig];
                 }
 
-                // Check album art change even from /api/state
+                // Instant push refresh when pushVersion changes
+                NSString *pushVer = PBString(st[@"pushVersion"], nil);
+                if (pushVer.length > 0 && ![pushVer isEqualToString:s.lastPushVersion]) {
+                    s.lastPushVersion = pushVer;
+                    if (s.needsPush) [s fetchPush];
+                }
+
+                // Remote webhook events (/api/goto, /api/notify, /api/refresh)
+                if (PBNumber(st[@"evSeq"])) {
+                    long long seq = PBLongLong(st[@"evSeq"], 0);
+                    if (s.hasEventSeq) {
+                        [s processRemoteEvents:PBArray(st[@"events"])];
+                    }
+                    s.lastEventSeq = seq;
+                    s.hasEventSeq = YES;
+                }
+
                 NSDictionary *m = PBDict(st[@"media"]);
                 if (m) [s maybeFetchAlbumArtFromMedia:m];
 
@@ -669,9 +1299,93 @@
                     s.offlineBanner.hidden = NO;
                     [s broadcastSnapshot];
                 }
+                if (s.consecutiveStateFailures >= 20) {
+                    [s tryMultiPCFailover];
+                }
             }
         });
     }];
+}
+
+- (void)processRemoteEvents:(NSArray *)events {
+    for (id evObj in events) {
+        NSDictionary *ev = PBDict(evObj);
+        if (!ev) continue;
+        NSString *type = [PBString(ev[@"type"], @"") lowercaseString];
+        NSDictionary *data = PBDict(ev[@"data"]);
+        if ([type isEqualToString:@"goto"]) {
+            NSString *step = [PBString(data[@"step"], @"") lowercaseString];
+            if ([step isEqualToString:@"next"] && self.pageViews.count > 1) {
+                [self navigateToPageIndex:(self.pageControl.currentPage + 1) % (NSInteger)self.pageViews.count animated:YES];
+            } else if ([step isEqualToString:@"prev"] && self.pageViews.count > 1) {
+                NSInteger prev = (self.pageControl.currentPage - 1 + (NSInteger)self.pageViews.count) % (NSInteger)self.pageViews.count;
+                [self navigateToPageIndex:prev animated:YES];
+            } else {
+                NSString *page = PBString(data[@"page"], PBString(ev[@"page"], @""));
+                if (page.length > 0) [self navigateToPageIdentifier:page animated:YES];
+            }
+        } else if ([type isEqualToString:@"notify"]) {
+            NSString *title = PBString(data[@"title"], @"");
+            NSString *body = PBString(data[@"body"], PBString(data[@"text"], @""));
+            NSString *msg = (title.length > 0 && body.length > 0) ? [NSString stringWithFormat:@"%@: %@", title, body]
+                          : (title.length > 0 ? title : body);
+            [self showToast:msg isError:NO];
+        } else if ([type isEqualToString:@"refresh"]) {
+            self.loadedConfigVersion = nil;
+            [self fetchConfig];
+        }
+    }
+}
+
+- (void)tryMultiPCFailover {
+    NSArray *allPcs = [PBPairingStore sharedStore].computers;
+    if (allPcs.count <= 1 || self.failoverProbing) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if ((now - self.lastFailoverTs) < 25.0) return;
+
+    self.lastFailoverTs = now;
+    self.failoverProbing = YES;
+    NSString *curId = self.client.computer.identifier;
+
+    __weak typeof(self) weakSelf = self;
+    __block NSInteger remaining = 0;
+    for (PBPairedComputer *pc in allPcs) {
+        if ([pc.identifier isEqualToString:curId]) continue;
+        remaining += 1;
+        PBAgentClient *probe = [[PBAgentClient alloc] initWithComputer:pc];
+        [probe getJSON:@"/api/state" completion:^(NSInteger status, id json, NSError *err) {
+            [probe invalidate];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PBDashboardViewController *s = weakSelf;
+                if (!s) return;
+                remaining -= 1;
+                if (remaining <= 0) s.failoverProbing = NO;
+                if (status == 200 && PBDict(json) && !s.snapshot.online) {
+                    s.failoverProbing = NO;
+                    [[PBPairingStore sharedStore] selectComputerWithID:pc.identifier];
+                    [s switchToComputer:pc];
+                    [s.delegate dashboardDidSwitchToComputer:pc];
+                    [s showToast:[NSString stringWithFormat:@"Auto-Failover: %@", pc.name] isError:NO];
+                }
+            });
+        }];
+    }
+    if (remaining == 0) self.failoverProbing = NO;
+}
+
+- (void)reportBatteryTelemetry {
+    if (!self.client || !self.snapshot.online) return;
+    UIDevice *dev = [UIDevice currentDevice];
+    dev.batteryMonitoringEnabled = YES;
+    float lvl = dev.batteryLevel;
+    if (lvl < 0.0f) return;
+    NSInteger pct = (NSInteger)llround(lvl * 100.0);
+    BOOL plugged = (dev.batteryState == UIDeviceBatteryStateCharging || dev.batteryState == UIDeviceBatteryStateFull);
+    NSInteger vw = (NSInteger)llround(self.view.bounds.size.width);
+    NSInteger vh = (NSInteger)llround(self.view.bounds.size.height);
+    NSString *path = [NSString stringWithFormat:@"/api/phone/battery?level=%ld&plugged=%@&source=ios&viewWidth=%ld&viewHeight=%ld",
+                      (long)pct, plugged ? @"true" : @"false", (long)vw, (long)vh];
+    [self.client postJSON:path body:nil completion:nil];
 }
 
 - (void)recordChartSamplesFromState:(NSDictionary *)st {
@@ -722,25 +1436,7 @@
     self.artInFlight = YES;
     __weak typeof(self) weakSelf = self;
     [self.client getData:@"/api/art" completion:^(NSInteger status, NSString *ct, NSData *data, NSError *err) {
-        UIImage *scaled = nil;
-        if (status == 200 && data.length > 0) {
-            // Downscale album cover on background queue to max 256×256 px (crucial on 512 MB RAM!)
-            UIImage *raw = [UIImage imageWithData:data];
-            if (raw) {
-                CGFloat maxDim = 256.0f;
-                CGFloat rw = raw.size.width, rh = raw.size.height;
-                if (rw > maxDim || rh > maxDim) {
-                    CGFloat ratio = MIN(maxDim / MAX(1.0f, rw), maxDim / MAX(1.0f, rh));
-                    CGSize sz = CGSizeMake(floorf(rw * ratio), floorf(rh * ratio));
-                    UIGraphicsBeginImageContextWithOptions(sz, YES, 1.0f);
-                    [raw drawInRect:CGRectMake(0, 0, sz.width, sz.height)];
-                    scaled = UIGraphicsGetImageFromCurrentImageContext();
-                    UIGraphicsEndImageContext();
-                } else {
-                    scaled = raw;
-                }
-            }
-        }
+        UIImage *scaled = (status == 200) ? [PBWidgetCardView downscaledImageFromData:data maxDimension:256.0f] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             PBDashboardViewController *s = weakSelf;
             if (!s) return;
@@ -874,37 +1570,164 @@
     }];
 }
 
-/// Fetches Open-Meteo weather THROUGH the PhoneBox Desktop Agent's /api/proxy so iOS 8.4.1
-/// never fails due to missing 2026 Root CAs (e.g. Let's Encrypt ISRG Root X1)!
+#pragma mark - Direct Public Feeds (Weather with HTTP fallback, Crypto, Exchange, HN)
+
+- (void)fetchPublicJSON:(NSString *)httpsURL fallbackHTTP:(NSString *)httpURL completion:(void (^)(id json))completion {
+    NSURL *url = [NSURL URLWithString:httpsURL];
+    if (!url) { if (completion) completion(nil); return; }
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 8.0;
+    NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+    __weak typeof(self) weakSelf = self;
+    [[sess dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        [sess finishTasksAndInvalidate];
+        id parsed = (!err && data.length > 0) ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (parsed) {
+            if (completion) completion(parsed);
+            return;
+        }
+        if (httpURL.length > 0 && weakSelf) {
+            [weakSelf fetchPublicJSON:httpURL fallbackHTTP:nil completion:completion];
+        } else if (completion) {
+            completion(nil);
+        }
+    }] resume];
+}
+
 - (void)fetchWeatherIfDue:(BOOL)force {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (!force && (now - self.lastWeatherTs) < 600.0) return;
-    if (self.weatherInFlight || !self.client) return;
+    if (self.weatherInFlight) return;
 
     NSDictionary *wCfg = PBDict(self.snapshot.config[@"weather"]);
     double lat = PBDouble(wCfg[@"lat"], 52.52);
     double lon = PBDouble(wCfg[@"lon"], 13.405);
     NSString *unit = [PBString(wCfg[@"unit"], @"celsius") isEqualToString:@"fahrenheit"] ? @"fahrenheit" : @"celsius";
 
-    NSString *target = [NSString stringWithFormat:
-        @"https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&temperature_unit=%@&timezone=auto&forecast_days=5",
+    NSString *query = [NSString stringWithFormat:
+        @"api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset&temperature_unit=%@&timezone=auto&forecast_days=5",
         lat, lon, unit];
-    NSString *proxyPath = [NSString stringWithFormat:@"/api/proxy?url=%@", PBPercentEncodeQueryValue(target)];
+    NSString *httpsURL = [@"https://" stringByAppendingString:query];
+    NSString *httpURL = [@"http://" stringByAppendingString:query];
 
     self.weatherInFlight = YES;
     __weak typeof(self) weakSelf = self;
-    [self.client getJSON:proxyPath completion:^(NSInteger status, id json, NSError *err) {
+    [self fetchPublicJSON:httpsURL fallbackHTTP:httpURL completion:^(id json) {
         dispatch_async(dispatch_get_main_queue(), ^{
             PBDashboardViewController *s = weakSelf;
             if (!s) return;
             s.weatherInFlight = NO;
-            if (status == 200 && PBDict(json)) {
+            if (PBDict(json)) {
                 s.lastWeatherTs = [NSDate timeIntervalSinceReferenceDate];
                 s.snapshot.weather = PBDict(json);
                 [s broadcastSnapshot];
             }
         });
     }];
+}
+
+- (void)fetchPublicFeedsIfDue:(BOOL)force {
+    BOOL wantCrypto = [self.neededFeeds containsObject:@"crypto"];
+    BOOL wantExch = [self.neededFeeds containsObject:@"exchange"];
+    BOOL wantHN = [self.neededFeeds containsObject:@"hackernews"];
+    if (!wantCrypto && !wantExch && !wantHN) return;
+
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (!force && (now - self.lastPublicFeedsTs) < 300.0) return;
+    if (self.publicFeedsInFlight) return;
+
+    self.publicFeedsInFlight = YES;
+    self.lastPublicFeedsTs = now;
+    __weak typeof(self) weakSelf = self;
+
+    if (wantCrypto) {
+        NSString *u = @"https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana,dogecoin&vs_currencies=usd,eur&include_24hr_change=true";
+        [self fetchPublicJSON:u fallbackHTTP:nil completion:^(id json) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PBDashboardViewController *s = weakSelf;
+                if (!s) return;
+                s.publicFeedsInFlight = NO;
+                NSDictionary *d = PBDict(json);
+                if (!d) return;
+                NSMutableArray *rows = [NSMutableArray array];
+                NSArray *coins = @[ @[ @"bitcoin", @"BTC" ], @[ @"ethereum", @"ETH" ], @[ @"solana", @"SOL" ], @[ @"dogecoin", @"DOGE" ] ];
+                for (NSArray *pair in coins) {
+                    NSDictionary *c = PBDict(d[pair[0]]);
+                    if (!c) continue;
+                    double usd = PBDouble(c[@"usd"], 0.0);
+                    double chg = PBDouble(c[@"usd_24h_change"], 0.0);
+                    [rows addObject:@{
+                        @"title": [NSString stringWithFormat:@"%@  $%.2f", pair[1], usd],
+                        @"detail": [NSString stringWithFormat:@"24h: %+.2f%% · €%.2f", chg, PBDouble(c[@"eur"], 0.0)],
+                        @"color": (chg >= 0.0 ? s.theme.okColor : s.theme.errColor)
+                    }];
+                }
+                if (rows.count > 0) {
+                    s.snapshot.feeds[@"crypto"] = rows;
+                    [s broadcastSnapshot];
+                }
+            });
+        }];
+    }
+
+    if (wantExch) {
+        [self fetchPublicJSON:@"https://api.frankfurter.app/latest?from=EUR&to=USD,GBP,CHF,JPY"
+                 fallbackHTTP:@"http://api.frankfurter.app/latest?from=EUR&to=USD,GBP,CHF,JPY"
+                   completion:^(id json) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PBDashboardViewController *s = weakSelf;
+                if (!s) return;
+                s.publicFeedsInFlight = NO;
+                NSDictionary *rates = PBDict(PBDict(json)[@"rates"]);
+                if (!rates) return;
+                NSMutableArray *rows = [NSMutableArray array];
+                for (NSString *code in @[ @"USD", @"GBP", @"CHF", @"JPY" ]) {
+                    NSNumber *v = PBNumber(rates[code]);
+                    if (!v) continue;
+                    [rows addObject:@{
+                        @"title": [NSString stringWithFormat:@"EUR → %@", code],
+                        @"detail": [NSString stringWithFormat:@"%.4f", v.doubleValue],
+                        @"color": s.theme.infoColor
+                    }];
+                }
+                if (rows.count > 0) {
+                    s.snapshot.feeds[@"exchange"] = rows;
+                    [s broadcastSnapshot];
+                }
+            });
+        }];
+    }
+
+    if (wantHN) {
+        [self fetchPublicJSON:@"https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=12"
+                 fallbackHTTP:@"http://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=12"
+                   completion:^(id json) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PBDashboardViewController *s = weakSelf;
+                if (!s) return;
+                s.publicFeedsInFlight = NO;
+                NSArray *hits = PBArray(PBDict(json)[@"hits"]);
+                if (!hits) return;
+                NSMutableArray *rows = [NSMutableArray array];
+                for (id hObj in hits) {
+                    NSDictionary *h = PBDict(hObj);
+                    if (!h) continue;
+                    [rows addObject:@{
+                        @"title": PBString(h[@"title"], @"Story"),
+                        @"detail": [NSString stringWithFormat:@"▲ %ld · %ld comments · %@",
+                                    (long)PBInt(h[@"points"], 0),
+                                    (long)PBInt(h[@"num_comments"], 0),
+                                    PBString(h[@"author"], @"")],
+                        @"color": s.theme.textColor
+                    }];
+                }
+                if (rows.count > 0) {
+                    s.snapshot.feeds[@"hackernews"] = rows;
+                    [s broadcastSnapshot];
+                }
+            });
+        }];
+    }
 }
 
 #pragma mark - Approval Overlay & USB Delegate
@@ -924,10 +1747,11 @@
 
 - (void)usbLink:(PBUSBLink *)link didChangeConnected:(BOOL)connected {
     self.snapshot.viaUSB = connected;
+    if (connected) [self showToast:@"USB-Verbindung aktiv" isError:NO];
     [self broadcastSnapshot];
 }
 
-#pragma mark - Night Mode
+#pragma mark - Night Mode & Screen Brightness
 
 - (BOOL)isWithinNightSchedule {
     NSDictionary *n = PBDict(self.snapshot.config[@"night"]);
@@ -948,11 +1772,31 @@
     return (nowMin >= startMin || nowMin < endMin);
 }
 
+- (void)restoreScreenBrightness {
+    if (self.nightBrightnessDimmed) {
+        self.nightBrightnessDimmed = NO;
+        [UIScreen mainScreen].brightness = self.savedBrightness;
+    }
+}
+
 - (void)updateNightOverlay {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    BOOL shouldShow = (self.manualNightMode || [self isWithinNightSchedule]) && (now >= self.wakeUntilTs) && self.approvalOverlay.hidden;
+    NSDictionary *nCfg = PBDict(self.snapshot.config[@"night"]);
+    BOOL followLock = PBBool(nCfg[@"followLock"], NO) && PBBool(self.snapshot.state[@"sessionLocked"], NO);
+    BOOL shouldShow = (self.manualNightMode || [self isWithinNightSchedule] || followLock)
+                      && (now >= self.wakeUntilTs)
+                      && self.approvalOverlay.hidden
+                      && self.overviewOverlay.hidden;
+
     self.nightOverlay.hidden = !shouldShow;
     if (shouldShow) {
+        if (!self.nightBrightnessDimmed) {
+            self.savedBrightness = [UIScreen mainScreen].brightness;
+            self.nightBrightnessDimmed = YES;
+            if (self.savedBrightness > 0.08f) {
+                [UIScreen mainScreen].brightness = 0.06f;
+            }
+        }
         static NSDateFormatter *tFmt = nil;
         static NSDateFormatter *dFmt = nil;
         if (!tFmt) {
@@ -964,6 +1808,8 @@
         NSDate *d = [NSDate date];
         self.nightClockLabel.text = [tFmt stringFromDate:d];
         self.nightDateLabel.text = [dFmt stringFromDate:d];
+    } else {
+        [self restoreScreenBrightness];
     }
 }
 
@@ -971,6 +1817,7 @@
     self.manualNightMode = NO;
     self.wakeUntilTs = [NSDate timeIntervalSinceReferenceDate] + 30.0;
     self.nightOverlay.hidden = YES;
+    [self restoreScreenBrightness];
 }
 
 #pragma mark - Options Menu (iPad-safe Popover!)
@@ -987,12 +1834,21 @@
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
+    if (self.pageViews.count > 1) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Alle Seiten (Übersicht)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [self openPageOverview];
+        }]];
+    }
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"Layout & Daten neu laden" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         self.loadedConfigVersion = nil;
         self.lastLayoutKey = nil;
+        self.loadedWallpaperRev = nil;
         [self fetchConfig];
         [self fetchState];
         [self fetchWeatherIfDue:YES];
+        [self fetchPublicFeedsIfDue:YES];
+        [self showToast:@"Aktualisiere Dashboard…" isError:NO];
     }]];
 
     NSString *nightTitle = self.manualNightMode ? @"Nachtmodus beenden" : @"Nachtmodus aktivieren";
@@ -1002,7 +1858,6 @@
         [self updateNightOverlay];
     }]];
 
-    // Switch between other paired PCs
     NSArray *allPcs = [PBPairingStore sharedStore].computers;
     for (PBPairedComputer *pc in allPcs) {
         if ([pc.identifier isEqualToString:cur.identifier]) continue;

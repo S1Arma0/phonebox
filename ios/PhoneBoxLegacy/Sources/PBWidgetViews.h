@@ -4,6 +4,14 @@
 
 @class PBAgentClient;
 
+// Cross-widget / dashboard notifications
+FOUNDATION_EXPORT NSString * const PBDiscordDidActNotification;
+FOUNDATION_EXPORT NSString * const PBRefreshFeedNotification;    // userInfo: @{ @"feed": @"obs" | @"docker" | ... }
+FOUNDATION_EXPORT NSString * const PBWidgetToastNotification;    // userInfo: @{ @"text": @"...", @"error": @NO }
+FOUNDATION_EXPORT NSString * const PBNavigateToPageNotification; // userInfo: @{ @"pageId": @"..." } or @{ @"index": @(i) }
+FOUNDATION_EXPORT NSString * const PBSwitchPCNotification;       // userInfo: @{ @"id": @"<fingerprint>" }
+FOUNDATION_EXPORT NSString * const PBRequestProcessKillNotification; // userInfo: @{ @"name": @"...", @"title": @"..." }
+
 /// Shared snapshot passed down to widgets on each poll tick (no duplicate state copies).
 @interface PBPanelSnapshot : NSObject
 @property (nonatomic, strong) NSDictionary *config;
@@ -17,13 +25,17 @@
 @property (nonatomic, strong) NSDictionary *pushData;
 @property (nonatomic, strong) NSDictionary *discord;     // /api/discord
 @property (nonatomic, strong) NSDictionary *discordChat; // /api/discord/chat
-@property (nonatomic, strong) NSDictionary *weather; // Open-Meteo JSON via /api/proxy
+@property (nonatomic, strong) NSDictionary *weather;     // Open-Meteo JSON
+@property (nonatomic, strong) NSMutableDictionary *feeds; // On-demand feeds keyed by name (obs, controls, docker, ha, etc.)
+@property (nonatomic, copy) NSArray *pages;              // Enabled page dicts for pagebuttons
+@property (nonatomic, assign) NSInteger currentPageIndex;
 @property (nonatomic, assign) BOOL online;
 @property (nonatomic, assign) BOOL viaUSB;
 @property (nonatomic, copy) NSString *hostName;
 @property (nonatomic, strong) NSMutableDictionary *metricHistory; // metricKey -> NSMutableArray<NSNumber*> (max 60)
 - (void)recordHistoryValue:(double)value forKey:(NSString *)key;
 - (NSArray *)historyForKey:(NSString *)key;
+- (id)feedForKey:(NSString *)key;
 @end
 
 /// Base card view for all native PhoneBox widgets.
@@ -54,5 +66,10 @@
 - (void)updateWithSnapshot:(PBPanelSnapshot *)snapshot;
 - (void)tickSecond;
 - (CGRect)contentBounds;
+
+// Helper to show a brief toast on the dashboard
++ (void)postToast:(NSString *)text isError:(BOOL)isError;
+// Helper to downscale an image safely on 512 MB RAM devices
++ (UIImage *)downscaledImageFromData:(NSData *)data maxDimension:(CGFloat)maxDim;
 
 @end

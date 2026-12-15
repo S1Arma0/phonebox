@@ -1,7 +1,16 @@
 #import "PBWidgetViews.h"
+#import "PBExtraWidgets.h"
+#import "PBLifeWidgets.h"
 #import "PBAgentClient.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
+
+NSString * const PBDiscordDidActNotification = @"PBDiscordDidActNotification";
+NSString * const PBRefreshFeedNotification = @"PBRefreshFeedNotification";
+NSString * const PBWidgetToastNotification = @"PBWidgetToastNotification";
+NSString * const PBNavigateToPageNotification = @"PBNavigateToPageNotification";
+NSString * const PBSwitchPCNotification = @"PBSwitchPCNotification";
+NSString * const PBRequestProcessKillNotification = @"PBRequestProcessKillNotification";
 
 static const NSUInteger PBMaxHistoryPoints = 60;
 
@@ -13,9 +22,16 @@ static const NSUInteger PBMaxHistoryPoints = 60;
     self = [super init];
     if (self) {
         _metricHistory = [NSMutableDictionary dictionary];
+        _feeds = [NSMutableDictionary dictionary];
+        _pages = @[];
         _albumArtId = -1;
     }
     return self;
+}
+
+- (id)feedForKey:(NSString *)key {
+    if (!key) return nil;
+    return self.feeds[key];
 }
 
 - (void)recordHistoryValue:(double)value forKey:(NSString *)key {
@@ -444,7 +460,7 @@ static NSString *PBWeatherDescription(NSInteger code) {
                                   theme:(PBTheme *)theme
                                  client:(PBAgentClient *)client {
     NSString *type = [PBString(spec[@"type"], @"") lowercaseString];
-    if ([type isEqualToString:@"clock"] || [type isEqualToString:@"analog"] || [type isEqualToString:@"wordclock"] || [type isEqualToString:@"worldclock"]) {
+    if ([type isEqualToString:@"clock"]) {
         return [[PBClockWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
     if ([type isEqualToString:@"stat"] || [type isEqualToString:@"gauge"] || [type isEqualToString:@"battery"] || [type isEqualToString:@"chargecare"] || [type isEqualToString:@"gpu"]) {
@@ -461,13 +477,13 @@ static NSString *PBWeatherDescription(NSInteger code) {
     if ([type isEqualToString:@"media"] || [type isEqualToString:@"media-remote"]) {
         return [[PBMediaWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
-    if ([type isEqualToString:@"volume"] || [type isEqualToString:@"audio-mixer"]) {
+    if ([type isEqualToString:@"volume"]) {
         return [[PBVolumeWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
     if ([type isEqualToString:@"shortcuts"] || [type isEqualToString:@"app-dock"]) {
         return [[PBShortcutsWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
-    if ([type isEqualToString:@"quotas"] || [type isEqualToString:@"quotaring"]) {
+    if ([type isEqualToString:@"quotas"] || [type isEqualToString:@"quotaring"] || [type isEqualToString:@"codexbar"]) {
         PBQuotasWidgetView *v = [[PBQuotasWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
         v.ringMode = [type isEqualToString:@"quotaring"];
         return v;
@@ -490,7 +506,38 @@ static NSString *PBWeatherDescription(NSInteger code) {
     if ([type isEqualToString:@"note"] || [type isEqualToString:@"push"] || [type isEqualToString:@"inbox"] || [type isEqualToString:@"forecast"] || [type isEqualToString:@"onair"] || [type isEqualToString:@"command"]) {
         return [[PBPushNoteWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
+
+    PBWidgetCardView *extra = [PBExtraWidgetFactory widgetViewForType:type spec:spec pageId:pageId theme:theme client:client];
+    if (extra) return extra;
+
+    PBWidgetCardView *life = [PBLifeWidgetFactory widgetViewForType:type spec:spec pageId:pageId theme:theme client:client];
+    if (life) return life;
+
     return [[PBFallbackWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
+}
+
++ (void)postToast:(NSString *)text isError:(BOOL)isError {
+    if (text.length == 0) return;
+    [[NSNotificationCenter defaultCenter] postNotificationName:PBWidgetToastNotification
+                                                        object:nil
+                                                      userInfo:@{ @"text": text, @"error": @(isError) }];
+}
+
++ (UIImage *)downscaledImageFromData:(NSData *)data maxDimension:(CGFloat)maxDim {
+    if (data.length == 0) return nil;
+    UIImage *raw = [UIImage imageWithData:data];
+    if (!raw) return nil;
+    CGFloat rw = raw.size.width;
+    CGFloat rh = raw.size.height;
+    if (rw <= 0.0f || rh <= 0.0f) return nil;
+    if (maxDim <= 0.0f || (rw <= maxDim && rh <= maxDim)) return raw;
+    CGFloat ratio = MIN(maxDim / rw, maxDim / rh);
+    CGSize sz = CGSizeMake(MAX(1.0f, floorf(rw * ratio)), MAX(1.0f, floorf(rh * ratio)));
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 1.0f);
+    [raw drawInRect:CGRectMake(0, 0, sz.width, sz.height)];
+    UIImage *scaled = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return scaled ?: raw;
 }
 
 - (instancetype)initWithSpec:(NSDictionary *)spec
@@ -1042,6 +1089,7 @@ static NSString *PBWeatherDescription(NSInteger code) {
 @property (nonatomic, strong) UIButton *playBtn;
 @property (nonatomic, strong) UIButton *nextBtn;
 @property (nonatomic, strong) UIButton *muteBtn;
+@property (nonatomic, strong) UIButton *playerBtn;
 @property (nonatomic, assign) double progFraction;
 @end
 
@@ -1100,10 +1148,14 @@ static NSString *PBWeatherDescription(NSInteger code) {
         _playBtn = [self makeControlButton:@"Play" action:@selector(onPlayPause)];
         _nextBtn = [self makeControlButton:@">>" action:@selector(onNext)];
         _muteBtn = [self makeControlButton:@"Vol" action:@selector(onMute)];
+        _playerBtn = [self makeControlButton:@"⇄" action:@selector(onSwitchPlayer)];
+        _playerBtn.titleLabel.font = [PBTheme boldFontOfSize:13.0f];
+        _playerBtn.hidden = YES;
         [self addSubview:_prevBtn];
         [self addSubview:_playBtn];
         [self addSubview:_nextBtn];
         [self addSubview:_muteBtn];
+        [self addSubview:_playerBtn];
     }
     return self;
 }
@@ -1112,6 +1164,15 @@ static NSString *PBWeatherDescription(NSInteger code) {
 - (void)onPlayPause { [self.client postJSON:@"/api/media/playpause" body:nil completion:nil]; }
 - (void)onNext { [self.client postJSON:@"/api/media/next" body:nil completion:nil]; }
 - (void)onMute { [self.client postJSON:@"/api/volume?op=mute" body:nil completion:nil]; }
+- (void)onSwitchPlayer {
+    [self.client postJSON:@"/api/media/select?step=1" body:nil completion:^(NSInteger status, id json, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (status == 200) {
+                [[NSNotificationCenter defaultCenter] postNotificationName:PBRefreshFeedNotification object:nil userInfo:@{ @"feed": @"media" }];
+            }
+        });
+    }];
+}
 
 - (void)updateWithSnapshot:(PBPanelSnapshot *)snapshot {
     NSDictionary *m = PBDict(snapshot.media) ?: PBDict(snapshot.state[@"media"]);
@@ -1121,6 +1182,8 @@ static NSString *PBWeatherDescription(NSInteger code) {
     NSString *artist = PBString(m[@"artist"], @"");
     NSString *app = PBString(m[@"app"], @"");
     BOOL playing = PBBool(m[@"playing"], NO);
+    NSArray *players = PBArray(m[@"players"]);
+    self.playerBtn.hidden = (players.count <= 1);
 
     self.subHeaderLabel.text = app;
     self.titleLabel.text = title.length > 0 ? title : @"Nothing playing";
@@ -1172,11 +1235,17 @@ static NSString *PBWeatherDescription(NSInteger code) {
 
     CGFloat btnY = CGRectGetMaxY(b) - btnH;
     CGFloat gap = 8.0f;
-    CGFloat bw = (b.size.width - gap * 3.0f) / 4.0f;
+    BOOL showSwitch = !self.playerBtn.hidden;
+    CGFloat switchW = showSwitch ? 34.0f : 0.0f;
+    CGFloat mainW = b.size.width - (showSwitch ? (switchW + gap) : 0.0f);
+    CGFloat bw = (mainW - gap * 3.0f) / 4.0f;
     self.prevBtn.frame = CGRectMake(b.origin.x, btnY, bw, btnH);
     self.playBtn.frame = CGRectMake(b.origin.x + (bw + gap) * 1.0f, btnY, bw, btnH);
     self.nextBtn.frame = CGRectMake(b.origin.x + (bw + gap) * 2.0f, btnY, bw, btnH);
     self.muteBtn.frame = CGRectMake(b.origin.x + (bw + gap) * 3.0f, btnY, bw, btnH);
+    if (showSwitch) {
+        self.playerBtn.frame = CGRectMake(CGRectGetMaxX(b) - switchW, btnY, switchW, btnH);
+    }
 }
 
 @end
@@ -1748,7 +1817,7 @@ static NSString *PBWeatherDescription(NSInteger code) {
 
 #pragma mark - 11. PBProcessesWidgetView
 
-@interface PBProcessesWidgetView () <UITableViewDataSource>
+@interface PBProcessesWidgetView () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, copy) NSArray *groups;
 @end
@@ -1763,6 +1832,7 @@ static NSString *PBWeatherDescription(NSInteger code) {
         _tableView.backgroundColor = [UIColor clearColor];
         _tableView.separatorColor = theme.borderColor;
         _tableView.dataSource = self;
+        _tableView.delegate = self;
         _tableView.rowHeight = 34.0f;
         _tableView.tableFooterView = [[UIView alloc] initWithFrame:CGRectZero];
         [self addSubview:_tableView];
@@ -1774,7 +1844,7 @@ static NSString *PBWeatherDescription(NSInteger code) {
     NSArray *g = PBArray(snapshot.procs[@"groups"]) ?: @[];
     self.groups = g;
     NSInteger total = PBInt(snapshot.procs[@"total"], 0);
-    self.subHeaderLabel.text = total > 0 ? [NSString stringWithFormat:@"%ld procs", (long)total] : @"";
+    self.subHeaderLabel.text = total > 0 ? [NSString stringWithFormat:@"%ld procs · Tap to kill", (long)total] : @"";
     [self.tableView reloadData];
 }
 
@@ -1788,22 +1858,37 @@ static NSString *PBWeatherDescription(NSInteger code) {
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cid];
         cell.backgroundColor = [UIColor clearColor];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.font = [PBTheme regularFontOfSize:13.0f];
         cell.detailTextLabel.font = [PBTheme monoFontOfSize:11.5f];
     }
     NSDictionary *p = PBDict(self.groups[(NSUInteger)indexPath.row]);
+    BOOL locked = PBBool(p[@"locked"], NO);
+    cell.selectionStyle = locked ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
     NSString *name = PBString(p[@"title"], @"");
     if (name.length == 0) name = PBString(p[@"name"], @"Process");
     NSInteger cnt = PBInt(p[@"count"], 1);
     double cpu = PBDouble(p[@"cpu"], 0.0);
     double mem = PBDouble(p[@"memMb"], 0.0);
     cell.textLabel.text = cnt > 1 ? [NSString stringWithFormat:@"%@ (%ld)", name, (long)cnt] : name;
-    cell.textLabel.textColor = self.theme.textColor;
+    cell.textLabel.textColor = locked ? self.theme.dimColor : self.theme.textColor;
     NSString *memStr = (mem >= 1024.0) ? [NSString stringWithFormat:@"%.1f GB", mem / 1024.0] : [NSString stringWithFormat:@"%.0f MB", mem];
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%.1f%% · %@", cpu, memStr];
     cell.detailTextLabel.textColor = (cpu >= 25.0) ? self.theme.warnColor : self.theme.mutedColor;
     return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSUInteger row = (NSUInteger)indexPath.row;
+    if (row >= self.groups.count) return;
+    NSDictionary *p = PBDict(self.groups[row]);
+    if (PBBool(p[@"locked"], NO)) return;
+    NSString *procName = PBString(p[@"name"], @"");
+    NSString *title = PBString(p[@"title"], procName);
+    if (procName.length == 0) return;
+    [[NSNotificationCenter defaultCenter] postNotificationName:PBRequestProcessKillNotification
+                                                        object:nil
+                                                      userInfo:@{ @"name": procName, @"title": title }];
 }
 
 - (void)layoutSubviews {
@@ -2020,8 +2105,6 @@ static NSString *PBWeatherDescription(NSInteger code) {
 @end
 
 #pragma mark - 14. PBDiscordWidgetView (discord, discord-bar, discord-controls, discord-pings, discord-chat)
-
-static NSString * const PBDiscordDidActNotification = @"PBDiscordDidActNotification";
 
 @interface PBDiscordWidgetView () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UIColor *blurpleColor;
