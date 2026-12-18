@@ -215,6 +215,7 @@ static const NSUInteger PBMaxHistoryPoints = 60;
     self.holdStartTs = [NSDate timeIntervalSinceReferenceDate];
     self.boxView.layer.borderColor = [self.fillTintColor colorWithAlphaComponent:0.85f].CGColor;
     self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.033 target:self selector:@selector(onHoldTick) userInfo:nil repeats:YES];
+    if (self.onHoldStarted) self.onHoldStarted();
 }
 
 - (void)onHoldTick {
@@ -243,11 +244,16 @@ static const NSUInteger PBMaxHistoryPoints = 60;
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
-    if (!self.fired) [self resetHoldVisual];
+    if (!self.fired) {
+        [self resetHoldVisual];
+        if (self.onHoldCancelled) self.onHoldCancelled();
+    }
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    BOOL wasFired = self.fired;
     [self resetHoldVisual];
+    if (!wasFired && self.onHoldCancelled) self.onHoldCancelled();
 }
 
 - (void)layoutSubviews {
@@ -723,7 +729,7 @@ static NSString *PBWeatherDescription(NSInteger code) {
     if ([type isEqualToString:@"volume"]) {
         return [[PBVolumeWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
-    if ([type isEqualToString:@"shortcuts"] || [type isEqualToString:@"app-dock"]) {
+    if ([type isEqualToString:@"shortcuts"] || [type isEqualToString:@"app-dock"] || [type isEqualToString:@"button"]) {
         return [[PBShortcutsWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
     if ([type isEqualToString:@"quotas"] || [type isEqualToString:@"quotaring"] || [type isEqualToString:@"codexbar"]) {
@@ -1924,12 +1930,14 @@ static NSString *PBWeatherDescription(NSInteger code) {
 
 @end
 
-#pragma mark - 7. PBShortcutsWidgetView (Petrol/Teal Bento Action Tiles matching Screenshot 3)
+#pragma mark - 7. PBShortcutsWidgetView (Petrol/Teal Bento Action Tiles, Big Button & Long-Press Support)
 
 @interface PBShortcutsWidgetView ()
 @property (nonatomic, strong) NSMutableArray *buttons;
 @property (nonatomic, copy) NSArray *shortcuts;
 @property (nonatomic, copy) NSString *lastSig;
+@property (nonatomic, strong) NSMutableDictionary *iconCache; // scId -> UIImage*
+@property (nonatomic, assign) BOOL suppressNextTap;
 @end
 
 @implementation PBShortcutsWidgetView
@@ -1939,8 +1947,38 @@ static NSString *PBWeatherDescription(NSInteger code) {
     if (self) {
         [self setHeaderTitle:@"SHORTCUTS" color:theme.mutedColor];
         _buttons = [NSMutableArray array];
+        _iconCache = [NSMutableDictionary dictionary];
+        if ([self.widgetType isEqualToString:@"button"]) self.hidesHeader = YES;
     }
     return self;
+}
+
+- (void)loadIconForShortcut:(NSDictionary *)sc intoImageView:(UIImageView *)iv fallbackLabel:(UILabel *)glyph {
+    NSString *scId = PBString(sc[@"id"], @"");
+    id rev = sc[@"iconRev"];
+    if (scId.length == 0 || !rev || rev == [NSNull null]) return;
+    UIImage *cached = self.iconCache[scId];
+    if (cached) {
+        iv.image = cached;
+        iv.hidden = NO;
+        glyph.hidden = YES;
+        return;
+    }
+    NSString *path = [NSString stringWithFormat:@"/api/shortcuts/icon?id=%@", PBPercentEncodeQueryValue(scId)];
+    __weak typeof(self) weakSelf = self;
+    __weak UIImageView *weakIV = iv;
+    __weak UILabel *weakGlyph = glyph;
+    [self.client getData:path completion:^(NSInteger status, NSString *ct, NSData *data, NSError *err) {
+        UIImage *img = (status == 200) ? [PBWidgetCardView downscaledImageFromData:data maxDimension:96.0f] : nil;
+        if (!img) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PBShortcutsWidgetView *s = weakSelf;
+            if (!s) return;
+            s.iconCache[scId] = img;
+            if (weakIV) { weakIV.image = img; weakIV.hidden = NO; }
+            if (weakGlyph) weakGlyph.hidden = YES;
+        });
+    }];
 }
 
 - (void)rebuildButtons:(NSArray *)list {
@@ -1948,7 +1986,7 @@ static NSString *PBWeatherDescription(NSInteger code) {
     [self.buttons removeAllObjects];
     self.shortcuts = list;
 
-    BOOL singleTile = (list.count == 1);
+    BOOL singleTile = (list.count == 1) || [self.widgetType isEqualToString:@"button"];
     self.hidesHeader = singleTile;
 
     for (NSUInteger i = 0; i < list.count; i++) {
@@ -1967,10 +2005,10 @@ static NSString *PBWeatherDescription(NSInteger code) {
         btn.layer.cornerRadius = singleTile ? 16.0f : 12.0f;
         btn.clipsToBounds = YES;
 
-        // Clean centered emblem circle (matching Screenshot 3's Gemini tile!)
         UIView *emblem = [[UIView alloc] initWithFrame:CGRectZero];
         emblem.tag = 90;
         emblem.backgroundColor = [UIColor colorWithRed:244/255.0f green:244/255.0f blue:246/255.0f alpha:0.95f];
+        emblem.clipsToBounds = YES;
         emblem.userInteractionEnabled = NO;
         [btn addSubview:emblem];
 
@@ -1983,6 +2021,13 @@ static NSString *PBWeatherDescription(NSInteger code) {
         glyph.userInteractionEnabled = NO;
         [emblem addSubview:glyph];
 
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectZero];
+        iv.tag = 93;
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.hidden = YES;
+        iv.userInteractionEnabled = NO;
+        [emblem addSubview:iv];
+
         UILabel *cap = [[UILabel alloc] initWithFrame:CGRectZero];
         cap.tag = 92;
         cap.textAlignment = NSTextAlignmentCenter;
@@ -1994,48 +2039,121 @@ static NSString *PBWeatherDescription(NSInteger code) {
         [btn addSubview:cap];
 
         [btn addTarget:self action:@selector(onTapShortcut:) forControlEvents:UIControlEventTouchUpInside];
+        if (PBBool(sc[@"hold"], NO)) {
+            UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onHoldShortcut:)];
+            lp.minimumPressDuration = 0.5;
+            [btn addGestureRecognizer:lp];
+        }
+
+        [self loadIconForShortcut:sc intoImageView:iv fallbackLabel:glyph];
         [self addSubview:btn];
         [self.buttons addObject:btn];
     }
     [self setNeedsLayout];
 }
 
-- (void)onTapShortcut:(UIButton *)sender {
-    NSUInteger idx = (NSUInteger)sender.tag;
+- (void)runShortcutAtIndex:(NSUInteger)idx hold:(BOOL)hold sender:(UIButton *)sender {
     if (idx >= self.shortcuts.count) return;
     NSDictionary *sc = PBDict(self.shortcuts[idx]);
     NSString *scId = PBString(sc[@"id"], @"");
+    NSString *label = PBString(sc[@"label"], scId);
     if (scId.length == 0) return;
 
-    sender.alpha = 0.55f;
+    sender.alpha = 0.50f;
     [UIView animateWithDuration:0.22 animations:^{ sender.alpha = 1.0f; }];
-    NSString *path = [NSString stringWithFormat:@"/api/run/%@", PBPercentEncodeQueryValue(scId)];
-    [self.client postJSON:path body:nil completion:nil];
+
+    NSString *path = hold
+        ? [NSString stringWithFormat:@"/api/run/%@?hold=true", PBPercentEncodeQueryValue(scId)]
+        : [NSString stringWithFormat:@"/api/run/%@", PBPercentEncodeQueryValue(scId)];
+
+    NSString *lowId = [scId lowercaseString];
+    NSString *lowLbl = [label lowercaseString];
+    BOOL looksLikeMonitorOff = ([lowId rangeOfString:@"monitor"].location != NSNotFound
+                                || [lowId rangeOfString:@"screen"].location != NSNotFound
+                                || [lowId rangeOfString:@"display"].location != NSNotFound
+                                || [lowLbl rangeOfString:@"bildschirm"].location != NSNotFound
+                                || [lowLbl rangeOfString:@"monitor"].location != NSNotFound
+                                || [lowLbl rangeOfString:@"screen off"].location != NSNotFound);
+
+    __weak typeof(self) weakSelf = self;
+    [self.client postJSON:path body:nil completion:^(NSInteger status, id json, NSError *err) {
+        if (status >= 200 && status < 300) {
+            return;
+        }
+        // Fallback for built-in monitor-off command if /api/run/{id} failed
+        if (looksLikeMonitorOff && !hold && weakSelf) {
+            [weakSelf.client postJSON:@"/api/controls/command/monitor-off" body:nil completion:^(NSInteger s2, id j2, NSError *e2) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    NSDictionary *d2 = PBDict(j2);
+                    BOOL ok2 = (s2 == 200) && (d2[@"ok"] == nil || PBBool(d2[@"ok"], YES));
+                    if (!ok2) {
+                        [PBWidgetCardView postToast:PBString(d2[@"error"], @"Bildschirm ausschalten fehlgeschlagen") isError:YES];
+                    }
+                });
+            }];
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *msg = PBString(PBDict(json)[@"error"], PBString(PBDict(json)[@"detail"], [NSString stringWithFormat:@"Shortcut '%@' fehlgeschlagen", label]));
+            [PBWidgetCardView postToast:msg isError:YES];
+        });
+    }];
+}
+
+- (void)onTapShortcut:(UIButton *)sender {
+    if (self.suppressNextTap) {
+        self.suppressNextTap = NO;
+        return;
+    }
+    [self runShortcutAtIndex:(NSUInteger)sender.tag hold:NO sender:sender];
+}
+
+- (void)onHoldShortcut:(UILongPressGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateBegan && [gr.view isKindOfClass:[UIButton class]]) {
+        self.suppressNextTap = YES;
+        [self runShortcutAtIndex:(NSUInteger)gr.view.tag hold:YES sender:(UIButton *)gr.view];
+    }
 }
 
 - (void)updateWithSnapshot:(PBPanelSnapshot *)snapshot {
     NSArray *all = PBArray(snapshot.config[@"shortcuts"]) ?: @[];
-    NSArray *onlyIds = PBArray(self.options[@"ids"]);
     NSMutableArray *filtered = [NSMutableArray array];
-    if (onlyIds.count > 0) {
-        for (id wanted in onlyIds) {
-            NSString *wid = PBString(wanted, @"");
+
+    if ([self.widgetType isEqualToString:@"button"]) {
+        NSString *wantId = PBString(self.options[@"id"], PBString(self.options[@"shortcut"], @""));
+        NSDictionary *match = nil;
+        if (wantId.length > 0) {
             for (id item in all) {
-                if ([PBString(PBDict(item)[@"id"], @"") isEqualToString:wid]) {
-                    [filtered addObject:item];
+                if ([PBString(PBDict(item)[@"id"], @"") isEqualToString:wantId]) {
+                    match = PBDict(item);
                     break;
                 }
             }
         }
+        if (!match && all.count > 0) match = PBDict(all.firstObject);
+        if (match) [filtered addObject:match];
     } else {
-        [filtered addObjectsFromArray:all];
+        NSArray *onlyIds = PBArray(self.options[@"ids"]);
+        if (onlyIds.count > 0) {
+            for (id wanted in onlyIds) {
+                NSString *wid = PBString(wanted, @"");
+                for (id item in all) {
+                    if ([PBString(PBDict(item)[@"id"], @"") isEqualToString:wid]) {
+                        [filtered addObject:item];
+                        break;
+                    }
+                }
+            }
+        } else {
+            [filtered addObjectsFromArray:all];
+        }
     }
 
     NSString *sig = [NSString stringWithFormat:@"%lu", (unsigned long)filtered.count];
     for (id item in filtered) {
         NSDictionary *d = PBDict(item);
         if (!d) continue;
-        sig = [sig stringByAppendingFormat:@"|%@:%@", PBString(d[@"id"], @""), PBString(d[@"label"], @"")];
+        sig = [sig stringByAppendingFormat:@"|%@:%@:%@:%d", PBString(d[@"id"], @""), PBString(d[@"label"], @""), PBString(d[@"iconRev"], @""), PBBool(d[@"hold"], NO)];
     }
     if (![sig isEqualToString:self.lastSig]) {
         self.lastSig = sig;
@@ -2076,11 +2194,13 @@ static NSString *PBWeatherDescription(NSInteger code) {
                                cellW, cellH);
         UIView *emblem = [btn viewWithTag:90];
         UILabel *glyph = (UILabel *)[emblem viewWithTag:91];
+        UIImageView *iv = (UIImageView *)[emblem viewWithTag:93];
         UILabel *cap = (UILabel *)[btn viewWithTag:92];
-        CGFloat d = MAX(24.0f, MIN(48.0f, MIN(cellW, cellH) * 0.34f));
+        CGFloat d = MAX(26.0f, MIN(52.0f, MIN(cellW, cellH) * 0.36f));
         emblem.frame = CGRectMake((cellW - d) * 0.5f, (cellH - d - 18.0f) * 0.5f, d, d);
         emblem.layer.cornerRadius = d * 0.5f;
         glyph.frame = emblem.bounds;
+        iv.frame = CGRectInset(emblem.bounds, 5.0f, 5.0f);
         glyph.font = [PBTheme boldFontOfSize:MAX(13.0f, d * 0.46f)];
         cap.frame = CGRectMake(8.0f, cellH - 24.0f, cellW - 16.0f, 18.0f);
     }
@@ -2797,7 +2917,7 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
 
 @end
 
-#pragma mark - 14. PBDiscordWidgetView (OLED Bento Discord + Channel Grid + Chat matching Screenshot 3)
+#pragma mark - 14. PBDiscordWidgetView (Filtered Single-Server Grid, Large Controls & General Server Chat)
 
 @interface PBDiscordWidgetView () <UITableViewDataSource>
 @property (nonatomic, strong) UIColor *blurpleColor;
@@ -2809,7 +2929,10 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
 
 // Speaker chips row
 @property (nonatomic, strong) UIScrollView *membersScroll;
-// Channel Bento grid box
+// Filtered server pill selector (shows ONLY favorites / active server, 1 expanded at a time!)
+@property (nonatomic, strong) UIScrollView *serversScroll;
+@property (nonatomic, strong) NSMutableArray *serverButtons;
+// Channel Bento grid box (ONLY the selected server's voice channels!)
 @property (nonatomic, strong) UIView *channelsBox;
 @property (nonatomic, strong) UILabel *guildHeaderLabel;
 @property (nonatomic, strong) UIScrollView *channelsScroll;
@@ -2822,10 +2945,18 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
 @property (nonatomic, strong) UILabel *emptyLabel;
 
 @property (nonatomic, copy) NSArray *members;
-@property (nonatomic, copy) NSArray *channels;
+@property (nonatomic, copy) NSArray *allChannels;
+@property (nonatomic, copy) NSArray *visibleGuilds;    // Array of @{ @"id": gid, @"name": name, @"channels": @[...] }
+@property (nonatomic, copy) NSArray *displayedChannels; // Channels of selectedGuildId ONLY
+@property (nonatomic, copy) NSString *selectedGuildId;
+@property (nonatomic, copy) NSString *lastWatchedGuildId;
 @property (nonatomic, copy) NSArray *notifications;
 @property (nonatomic, copy) NSArray *chatMessages;
 @property (nonatomic, copy) NSString *activeChannelId;
+@property (nonatomic, copy) NSString *activeGuildId;
+@property (nonatomic, copy) NSString *activeGuildName;
+@property (nonatomic, copy) NSString *autoChatGuildId;
+@property (nonatomic, assign) BOOL chatPickInFlight;
 @property (nonatomic, assign) BOOL inCall;
 @property (nonatomic, copy) NSString *lastMembersSig;
 @property (nonatomic, copy) NSString *lastChannelsSig;
@@ -2836,10 +2967,10 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
 - (UIButton *)makeIconToolBtn:(NSString *)icon action:(SEL)sel {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.backgroundColor = self.theme.cardHighlightColor;
-    b.layer.cornerRadius = 10.0f;
+    b.layer.cornerRadius = 12.0f;
     b.layer.borderWidth = 1.0f;
     b.layer.borderColor = self.theme.borderColor.CGColor;
-    if (icon) [b setImage:[PBTheme vectorIcon:icon size:15.0f color:self.theme.textColor] forState:UIControlStateNormal];
+    if (icon) [b setImage:[PBTheme vectorIcon:icon size:21.0f color:self.theme.textColor] forState:UIControlStateNormal];
     [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
 }
@@ -2849,6 +2980,7 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
     if (self) {
         self.hidesHeader = YES;
         _blurpleColor = [UIColor colorWithRed:88/255.0f green:101/255.0f blue:242/255.0f alpha:1.0f];
+        _serverButtons = [NSMutableArray array];
         _channelButtons = [NSMutableArray array];
 
         _channelTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -2858,7 +2990,7 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
         _muteBtn = [self makeIconToolBtn:@"mic" action:@selector(onMute)];
         _deafenBtn = [self makeIconToolBtn:@"headphones" action:@selector(onDeafen)];
         _modeBtn = [self makeIconToolBtn:nil action:@selector(onInputMode)];
-        _modeBtn.titleLabel.font = [PBTheme boldFontOfSize:10.0f];
+        _modeBtn.titleLabel.font = [PBTheme boldFontOfSize:12.5f];
         [_modeBtn setTitle:@"VAD" forState:UIControlStateNormal];
         [_modeBtn setTitleColor:theme.textColor forState:UIControlStateNormal];
         _leaveBtn = [self makeIconToolBtn:@"leave" action:@selector(onLeave)];
@@ -2870,6 +3002,10 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
         _membersScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
         _membersScroll.showsHorizontalScrollIndicator = NO;
         [self addSubview:_membersScroll];
+
+        _serversScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+        _serversScroll.showsHorizontalScrollIndicator = NO;
+        [self addSubview:_serversScroll];
 
         _channelsBox = [[UIView alloc] initWithFrame:CGRectZero];
         _channelsBox.backgroundColor = [UIColor colorWithRed:22/255.0f green:22/255.0f blue:29/255.0f alpha:1.0f];
@@ -2896,7 +3032,7 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
         [self addSubview:_chatHeaderPill];
 
         _chatHeaderLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        _chatHeaderLabel.font = [PBTheme mediumFontOfSize:12.0f];
+        _chatHeaderLabel.font = [PBTheme mediumFontOfSize:12.5f];
         _chatHeaderLabel.textColor = theme.textColor;
         [_chatHeaderPill addSubview:_chatHeaderLabel];
 
@@ -2904,7 +3040,7 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
         _tableView.backgroundColor = [UIColor clearColor];
         _tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
         _tableView.dataSource = self;
-        _tableView.rowHeight = 36.0f;
+        _tableView.rowHeight = 40.0f;
         [self addSubview:_tableView];
 
         _emptyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -2941,13 +3077,102 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
 - (void)onInputMode { [self sendDiscordAction:@"inputmode" query:nil]; }
 - (void)onLeave { [self sendDiscordAction:@"leave" query:nil]; }
 
+- (void)onTapServerPill:(UIButton *)sender {
+    NSUInteger idx = (NSUInteger)sender.tag;
+    if (idx >= self.visibleGuilds.count) return;
+    NSDictionary *g = self.visibleGuilds[idx];
+    NSString *gid = PBString(g[@"id"], @"");
+    if (gid.length > 0 && ![gid isEqualToString:self.selectedGuildId]) {
+        self.selectedGuildId = gid;
+        self.lastChannelsSig = nil;
+        [self rebuildServerAndChannelUI];
+        [self watchSelectedGuildIfNeeded];
+    }
+}
+
 - (void)onTapChannelBtn:(UIButton *)sender {
     NSUInteger idx = (NSUInteger)sender.tag;
-    if (idx >= self.channels.count) return;
-    NSString *chId = PBString(PBDict(self.channels[idx])[@"id"], @"");
+    if (idx >= self.displayedChannels.count) return;
+    NSString *chId = PBString(PBDict(self.displayedChannels[idx])[@"id"], @"");
     if (chId.length > 0) {
         [self sendDiscordAction:@"join" query:[NSString stringWithFormat:@"channel=%@", PBPercentEncodeQueryValue(chId)]];
     }
+}
+
+- (void)watchSelectedGuildIfNeeded {
+    if (self.selectedGuildId.length == 0 || [self.selectedGuildId isEqualToString:self.lastWatchedGuildId]) return;
+    self.lastWatchedGuildId = self.selectedGuildId;
+    NSString *p = [NSString stringWithFormat:@"/api/discord/watch?guilds=%@", PBPercentEncodeQueryValue(self.selectedGuildId)];
+    [self.client postJSON:p body:nil completion:nil];
+}
+
+/// Automatically switches /api/discord/chat to the general (or first) TEXT channel of the server whose voice call we are in!
+- (void)autoSelectServerGeneralChatForGuild:(NSString *)guildId {
+    if (guildId.length == 0 || self.chatPickInFlight) return;
+    self.chatPickInFlight = YES;
+    NSString *pickPath = [NSString stringWithFormat:@"/api/discord/chat?picker=true&guild=%@", PBPercentEncodeQueryValue(guildId)];
+    __weak typeof(self) weakSelf = self;
+    [self.client getJSON:pickPath completion:^(NSInteger status, id json, NSError *err) {
+        if (status != 200 || !PBDict(json)) {
+            dispatch_async(dispatch_get_main_queue(), ^{ weakSelf.chatPickInFlight = NO; });
+            return;
+        }
+        NSArray *textChans = PBArray(json[@"channels"]) ?: @[];
+        if (textChans.count == 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.chatPickInFlight = NO;
+                weakSelf.autoChatGuildId = guildId;
+            });
+            return;
+        }
+
+        // Priority: 1) exact/clean "allgemein" or "general", 2) contains "allgemein"/"general"/"hauptchat", 3) first text channel
+        NSString *chosenId = nil;
+        NSCharacterSet *letters = [NSCharacterSet alphanumericCharacterSet];
+        for (id cObj in textChans) {
+            NSDictionary *c = PBDict(cObj);
+            NSString *raw = [PBString(c[@"name"], @"") lowercaseString];
+            NSString *clean = [[raw componentsSeparatedByCharactersInSet:[letters invertedSet]] componentsJoinedByString:@""];
+            if ([clean isEqualToString:@"allgemein"] || [clean isEqualToString:@"general"]) {
+                chosenId = PBString(c[@"id"], @"");
+                break;
+            }
+        }
+        if (chosenId.length == 0) {
+            for (id cObj in textChans) {
+                NSDictionary *c = PBDict(cObj);
+                NSString *raw = [PBString(c[@"name"], @"") lowercaseString];
+                if ([raw rangeOfString:@"allgemein"].location != NSNotFound
+                    || [raw rangeOfString:@"general"].location != NSNotFound
+                    || [raw rangeOfString:@"hauptchat"].location != NSNotFound) {
+                    chosenId = PBString(c[@"id"], @"");
+                    break;
+                }
+            }
+        }
+        if (chosenId.length == 0) {
+            chosenId = PBString(PBDict(textChans.firstObject)[@"id"], @"");
+        }
+        if (chosenId.length == 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{ weakSelf.chatPickInFlight = NO; });
+            return;
+        }
+
+        NSString *choosePath = [NSString stringWithFormat:@"/api/discord/chat/choose?channel=%@", PBPercentEncodeQueryValue(chosenId)];
+        [weakSelf.client postJSON:choosePath body:nil completion:^(NSInteger s2, id j2, NSError *e2) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                PBDiscordWidgetView *s = weakSelf;
+                if (!s) return;
+                s.chatPickInFlight = NO;
+                if (s2 == 200) {
+                    s.autoChatGuildId = guildId;
+                    [[NSNotificationCenter defaultCenter] postNotificationName:PBRefreshFeedNotification
+                                                                        object:nil
+                                                                      userInfo:@{ @"feed": @"discordChat" }];
+                }
+            });
+        }];
+    }];
 }
 
 - (void)rebuildMemberChips {
@@ -2994,15 +3219,64 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
     self.membersScroll.contentSize = CGSizeMake(x, 32.0f);
 }
 
-- (void)rebuildChannelTiles {
+- (void)rebuildServerAndChannelUI {
+    for (UIView *v in self.serverButtons) [v removeFromSuperview];
+    [self.serverButtons removeAllObjects];
     for (UIView *v in self.channelButtons) [v removeFromSuperview];
     [self.channelButtons removeAllObjects];
 
-    NSString *firstGuild = PBString(PBDict(self.channels.firstObject)[@"guild"], @"Voice-Kanäle");
-    self.guildHeaderLabel.text = [NSString stringWithFormat:@"● %@  (%lu Kanäle)", firstGuild, (unsigned long)self.channels.count];
+    // Pick which server's channels to show inside channelsBox (ONLY ONE server!)
+    NSDictionary *chosenGuild = nil;
+    for (NSDictionary *g in self.visibleGuilds) {
+        if ([PBString(g[@"id"], @"") isEqualToString:self.selectedGuildId]) {
+            chosenGuild = g;
+            break;
+        }
+    }
+    if (!chosenGuild && self.visibleGuilds.count > 0) {
+        chosenGuild = self.visibleGuilds.firstObject;
+        self.selectedGuildId = PBString(chosenGuild[@"id"], @"");
+    }
 
-    for (NSUInteger i = 0; i < self.channels.count; i++) {
-        NSDictionary *ch = PBDict(self.channels[i]);
+    // Build compact horizontal server pills (only visible/filtered servers!)
+    CGFloat sx = 0.0f;
+    for (NSUInteger i = 0; i < self.visibleGuilds.count; i++) {
+        NSDictionary *g = self.visibleGuilds[i];
+        NSString *gid = PBString(g[@"id"], @"");
+        NSString *gname = PBString(g[@"name"], @"Server");
+        BOOL isSel = [gid isEqualToString:self.selectedGuildId];
+        BOOL isHere = (self.activeGuildId.length > 0 && [gid isEqualToString:self.activeGuildId]);
+
+        UIButton *sb = [UIButton buttonWithType:UIButtonTypeCustom];
+        sb.tag = (NSInteger)i;
+        sb.backgroundColor = isSel
+            ? [UIColor colorWithRed:38/255.0f green:42/255.0f blue:82/255.0f alpha:1.0f]
+            : self.theme.cardHighlightColor;
+        sb.layer.cornerRadius = 15.0f;
+        sb.layer.borderWidth = 1.0f;
+        sb.layer.borderColor = (isSel ? self.theme.activeBorderColor : self.theme.borderColor).CGColor;
+        sb.titleLabel.font = [PBTheme mediumFontOfSize:11.5f];
+        NSString *title = isHere ? [@"● " stringByAppendingString:gname] : gname;
+        [sb setTitle:title forState:UIControlStateNormal];
+        [sb setTitleColor:(isSel ? self.theme.textColor : self.theme.mutedColor) forState:UIControlStateNormal];
+        sb.contentEdgeInsets = UIEdgeInsetsMake(0, 12.0f, 0, 12.0f);
+        [sb sizeToFit];
+        CGFloat pw = MAX(60.0f, MIN(170.0f, sb.bounds.size.width + 6.0f));
+        sb.frame = CGRectMake(sx, 0, pw, 30.0f);
+        [sb addTarget:self action:@selector(onTapServerPill:) forControlEvents:UIControlEventTouchUpInside];
+        [self.serversScroll addSubview:sb];
+        [self.serverButtons addObject:sb];
+        sx += pw + 8.0f;
+    }
+    self.serversScroll.contentSize = CGSizeMake(sx, 30.0f);
+
+    NSArray *chans = PBArray(chosenGuild[@"channels"]) ?: @[];
+    self.displayedChannels = chans;
+    NSString *gTitle = PBString(chosenGuild[@"name"], @"Voice-Kanäle");
+    self.guildHeaderLabel.text = [NSString stringWithFormat:@"● %@  (%lu Kanäle)", gTitle, (unsigned long)chans.count];
+
+    for (NSUInteger i = 0; i < chans.count; i++) {
+        NSDictionary *ch = PBDict(chans[i]);
         if (!ch) continue;
         NSString *cid = PBString(ch[@"id"], @"");
         NSString *cname = PBString(ch[@"name"], @"Voice");
@@ -3052,7 +3326,6 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
     BOOL connected = PBBool(snap[@"connected"], NO);
     NSString *chId = PBString(snap[@"channelId"], @"");
     NSString *chName = PBString(snap[@"channelName"], @"");
-    NSString *guildName = PBString(snap[@"guildName"], @"");
     BOOL muted = PBBool(snap[@"muted"], NO);
     BOOL deafened = PBBool(snap[@"deafened"], NO);
     NSString *inputMode = PBString(snap[@"inputMode"], @"");
@@ -3060,34 +3333,101 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
     self.activeChannelId = chId;
     self.inCall = (chId.length > 0 || chName.length > 0);
     self.members = PBArray(snap[@"members"]) ?: @[];
-    self.channels = PBArray(snap[@"channels"]) ?: @[];
+    self.allChannels = PBArray(snap[@"channels"]) ?: @[];
     self.notifications = PBArray(snap[@"notifications"]) ?: @[];
-    self.chatMessages = PBArray(PBDict(snapshot.discordChat)[@"messages"]) ?: @[];
+
+    // Resolve active voice call's guildId & guildName from channels list
+    NSString *foundGid = @"";
+    NSString *foundGname = @"";
+    if (chId.length > 0) {
+        for (id cObj in self.allChannels) {
+            NSDictionary *c = PBDict(cObj);
+            if ([PBString(c[@"id"], @"") isEqualToString:chId]) {
+                foundGid = PBString(c[@"guildId"], @"");
+                foundGname = PBString(c[@"guild"], @"");
+                break;
+            }
+        }
+    }
+    BOOL activeGuildChanged = (foundGid.length > 0 && ![foundGid isEqualToString:self.activeGuildId]);
+    self.activeGuildId = foundGid;
+    self.activeGuildName = foundGname;
+
+    // Group voice channels by server & apply favorites filter (never dump every server at once!)
+    NSSet *favG = [NSSet setWithArray:PBArray(self.options[@"favGuilds"]) ?: @[]];
+    NSSet *favC = [NSSet setWithArray:PBArray(self.options[@"favChannels"]) ?: @[]];
+    BOOL hasFavs = (favG.count > 0 || favC.count > 0);
+
+    NSMutableArray *guildOrder = [NSMutableArray array];
+    NSMutableDictionary *guildChans = [NSMutableDictionary dictionary];
+    NSMutableDictionary *guildNames = [NSMutableDictionary dictionary];
+    for (id cObj in self.allChannels) {
+        NSDictionary *c = PBDict(cObj);
+        if (!c) continue;
+        NSString *gid = PBString(c[@"guildId"], PBString(c[@"guild"], @"other"));
+        if (!guildChans[gid]) {
+            guildChans[gid] = [NSMutableArray array];
+            guildNames[gid] = PBString(c[@"guild"], @"Server");
+            [guildOrder addObject:gid];
+        }
+        [guildChans[gid] addObject:c];
+    }
+
+    // Put active voice call server FIRST
+    if (foundGid.length > 0 && [guildOrder containsObject:foundGid]) {
+        [guildOrder removeObject:foundGid];
+        [guildOrder insertObject:foundGid atIndex:0];
+    }
+
+    NSMutableArray *filteredGuilds = [NSMutableArray array];
+    for (NSString *gid in guildOrder) {
+        NSArray *chans = guildChans[gid];
+        BOOL isHere = (foundGid.length > 0 && [gid isEqualToString:foundGid]);
+        if (hasFavs) {
+            BOOL guildStarred = [favG containsObject:gid];
+            NSMutableArray *starredChans = [NSMutableArray array];
+            BOOL anyChanStarred = NO;
+            for (NSDictionary *c in chans) {
+                NSString *cid = PBString(c[@"id"], @"");
+                if ([favC containsObject:cid]) anyChanStarred = YES;
+                if ([favC containsObject:cid] || [cid isEqualToString:chId]) [starredChans addObject:c];
+            }
+            if (!guildStarred && !anyChanStarred && !isHere) continue;
+            NSArray *useChans = anyChanStarred ? starredChans : chans;
+            [filteredGuilds addObject:@{ @"id": gid, @"name": guildNames[gid], @"channels": useChans }];
+        } else {
+            // Without favorites: if in a call, cap list to active server + at most 4 quick-switch servers (max 5 total!)
+            [filteredGuilds addObject:@{ @"id": gid, @"name": guildNames[gid], @"channels": chans }];
+            if (filteredGuilds.count >= 5) break;
+        }
+    }
+    self.visibleGuilds = filteredGuilds;
+
+    if (activeGuildChanged || self.selectedGuildId.length == 0) {
+        if (foundGid.length > 0) self.selectedGuildId = foundGid;
+        else if (filteredGuilds.count > 0) self.selectedGuildId = PBString(filteredGuilds.firstObject[@"id"], @"");
+    }
 
     // Top-left title ("valo VOICE")
     NSMutableAttributedString *ht = [[NSMutableAttributedString alloc] initWithString:(self.inCall ? chName : @"Discord") attributes:@{
-        NSFontAttributeName: [PBTheme boldFontOfSize:14.0f],
+        NSFontAttributeName: [PBTheme boldFontOfSize:15.0f],
         NSForegroundColorAttributeName: self.theme.textColor
     }];
     [ht appendAttributedString:[[NSAttributedString alloc] initWithString:(self.inCall ? @"  VOICE" : (connected ? @"  BEREIT" : @"  OFFLINE")) attributes:@{
-        NSFontAttributeName: [PBTheme mediumFontOfSize:10.0f],
+        NSFontAttributeName: [PBTheme mediumFontOfSize:10.5f],
         NSForegroundColorAttributeName: connected ? self.theme.mutedColor : self.theme.warnColor
     }]];
     self.channelTitleLabel.attributedText = ht;
 
-    // Chat header pill ("valo · Server")
-    NSString *chatHdr = self.inCall
-        ? (guildName.length > 0 ? [NSString stringWithFormat:@"● %@ · %@", chName, guildName] : [NSString stringWithFormat:@"● %@", chName])
-        : ([self isPingsOnly] ? @"● Discord Pings" : @"● Discord Chat");
-    self.chatHeaderLabel.text = chatHdr;
-
-    // Update icon buttons
+    // Large control button visuals (21px crisp icons!)
     BOOL effMute = muted || deafened;
-    [self.muteBtn setImage:[PBTheme vectorIcon:(effMute ? @"micoff" : @"mic") size:15.0f color:(effMute ? [UIColor whiteColor] : self.theme.textColor)] forState:UIControlStateNormal];
-    self.muteBtn.backgroundColor = effMute ? [self.theme.errColor colorWithAlphaComponent:0.85f] : self.theme.cardHighlightColor;
+    [self.muteBtn setImage:[PBTheme vectorIcon:(effMute ? @"micoff" : @"mic") size:21.0f color:(effMute ? [UIColor whiteColor] : self.theme.textColor)] forState:UIControlStateNormal];
+    self.muteBtn.backgroundColor = effMute ? [self.theme.errColor colorWithAlphaComponent:0.88f] : self.theme.cardHighlightColor;
+    self.muteBtn.layer.borderColor = (effMute ? self.theme.errColor : self.theme.borderColor).CGColor;
 
-    [self.deafenBtn setImage:[PBTheme vectorIcon:@"headphones" size:15.0f color:(deafened ? [UIColor whiteColor] : self.theme.textColor)] forState:UIControlStateNormal];
-    self.deafenBtn.backgroundColor = deafened ? [self.theme.errColor colorWithAlphaComponent:0.85f] : self.theme.cardHighlightColor;
+    [self.deafenBtn setImage:[PBTheme vectorIcon:@"headphones" size:21.0f color:(deafened ? [UIColor whiteColor] : self.theme.textColor)] forState:UIControlStateNormal];
+    self.deafenBtn.backgroundColor = deafened ? [self.theme.errColor colorWithAlphaComponent:0.88f] : self.theme.cardHighlightColor;
+    self.deafenBtn.layer.borderColor = (deafened ? self.theme.errColor : self.theme.borderColor).CGColor;
 
     BOOL isPTT = [inputMode isEqualToString:@"PUSH_TO_TALK"];
     [self.modeBtn setTitle:(isPTT ? @"PTT" : @"VAD") forState:UIControlStateNormal];
@@ -3096,13 +3436,46 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
 
     self.leaveBtn.enabled = self.inCall && connected;
     self.leaveBtn.alpha = self.leaveBtn.enabled ? 1.0f : 0.35f;
-    self.leaveBtn.backgroundColor = self.leaveBtn.enabled ? [self.theme.errColor colorWithAlphaComponent:0.25f] : self.theme.cardHighlightColor;
+    self.leaveBtn.backgroundColor = self.leaveBtn.enabled ? [self.theme.errColor colorWithAlphaComponent:0.30f] : self.theme.cardHighlightColor;
     self.leaveBtn.layer.borderColor = (self.leaveBtn.enabled ? self.theme.errColor : self.theme.borderColor).CGColor;
 
-    if ([self isChatOnly] || [self isPingsOnly]) {
-        NSInteger cnt = [self isChatOnly] ? (NSInteger)self.chatMessages.count : (NSInteger)self.notifications.count;
-        self.emptyLabel.hidden = (cnt > 0);
-        self.emptyLabel.text = [self isChatOnly] ? @"Noch keine Nachrichten" : @"Keine Benachrichtigungen";
+    // Discord Chat: auto-switch from voice chat to the server's General (or first) text channel!
+    NSDictionary *chatRoot = PBDict(snapshot.discordChat);
+    self.chatMessages = PBArray(chatRoot[@"messages"]) ?: @[];
+    if ([self isChatOnly]) {
+        BOOL chatEnabled = PBBool(chatRoot[@"enabled"], NO);
+        BOOL chatReady = PBBool(chatRoot[@"ready"], NO);
+        BOOL isVoiceChat = PBBool(chatRoot[@"voice"], YES);
+        NSDictionary *chatCh = PBDict(chatRoot[@"channel"]);
+        NSString *chatChName = PBString(chatCh[@"name"], @"");
+        NSString *chatChGuild = PBString(chatCh[@"guild"], @"");
+
+        if (chatEnabled && chatReady && self.inCall && foundGid.length > 0) {
+            BOOL wrongGuild = (foundGname.length > 0 && chatChGuild.length > 0 && ![chatChGuild isEqualToString:foundGname]);
+            if (isVoiceChat || wrongGuild || ![self.autoChatGuildId isEqualToString:foundGid]) {
+                [self autoSelectServerGeneralChatForGuild:foundGid];
+            }
+        }
+
+        if (chatChName.length > 0) {
+            NSString *prefix = isVoiceChat ? @"🔊 " : @"# ";
+            self.chatHeaderLabel.text = chatChGuild.length > 0
+                ? [NSString stringWithFormat:@"%@%@ · %@", prefix, chatChName, chatChGuild]
+                : [NSString stringWithFormat:@"%@%@", prefix, chatChName];
+        } else {
+            self.chatHeaderLabel.text = foundGname.length > 0
+                ? [NSString stringWithFormat:@"# Allgemein · %@", foundGname]
+                : @"# Discord Chat";
+        }
+
+        self.emptyLabel.hidden = (self.chatMessages.count > 0);
+        self.emptyLabel.text = !chatEnabled ? @"Discord Chat in PC-Einstellungen aktivieren"
+                             : (!chatReady ? @"Warte auf Discord Chat…" : @"Noch keine Nachrichten");
+        [self.tableView reloadData];
+    } else if ([self isPingsOnly]) {
+        self.chatHeaderLabel.text = @"● Discord Pings";
+        self.emptyLabel.hidden = (self.notifications.count > 0);
+        self.emptyLabel.text = @"Keine Benachrichtigungen";
         [self.tableView reloadData];
     } else if (![self isBarOnly]) {
         NSMutableString *msig = [NSMutableString string];
@@ -3115,16 +3488,19 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
             [self rebuildMemberChips];
         }
 
-        NSMutableString *csig = [NSMutableString stringWithFormat:@"%@|", chId];
-        for (id c in self.channels) {
-            NSDictionary *cd = PBDict(c);
-            [csig appendFormat:@"%@:%ld|", PBString(cd[@"id"], @""), (long)PBInt(cd[@"count"], 0)];
+        NSMutableString *csig = [NSMutableString stringWithFormat:@"%@|%@|", chId, self.selectedGuildId ?: @""];
+        for (NSDictionary *g in self.visibleGuilds) {
+            [csig appendFormat:@"G%@:", PBString(g[@"id"], @"")];
+            for (NSDictionary *cd in PBArray(g[@"channels"])) {
+                [csig appendFormat:@"%@:%ld,", PBString(cd[@"id"], @""), (long)PBInt(cd[@"count"], 0)];
+            }
         }
         if (![csig isEqualToString:self.lastChannelsSig]) {
             self.lastChannelsSig = csig;
-            [self rebuildChannelTiles];
+            [self rebuildServerAndChannelUI];
+            [self watchSelectedGuildIfNeeded];
         }
-        self.emptyLabel.hidden = (self.channels.count > 0 || self.members.count > 0);
+        self.emptyLabel.hidden = (self.visibleGuilds.count > 0 || self.members.count > 0);
         if (!self.emptyLabel.hidden) {
             self.emptyLabel.text = connected ? @"Keine Voice-Kanäle gefunden" : @"Discord auf dem PC öffnen";
         }
@@ -3145,15 +3521,19 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
         cell.backgroundColor = [UIColor clearColor];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.font = [PBTheme mediumFontOfSize:12.0f];
-        cell.detailTextLabel.font = [PBTheme regularFontOfSize:11.5f];
+        cell.textLabel.font = [PBTheme boldFontOfSize:12.0f];
+        cell.detailTextLabel.font = [PBTheme regularFontOfSize:12.0f];
+        cell.detailTextLabel.numberOfLines = 2;
     }
     NSUInteger r = (NSUInteger)indexPath.row;
     if ([self isChatOnly]) {
         NSDictionary *m = PBDict(self.chatMessages[r]);
         cell.textLabel.text = PBString(m[@"author"], @"User");
         cell.textLabel.textColor = self.blurpleColor;
-        cell.detailTextLabel.text = PBString(m[@"text"], @"");
+        NSString *txt = PBString(m[@"text"], @"");
+        if (txt.length == 0 && PBInt(m[@"attachments"], 0) > 0) txt = @"[Anhang]";
+        if (txt.length == 0 && PBString(m[@"embed"], @"").length > 0) txt = PBString(m[@"embed"], @"");
+        cell.detailTextLabel.text = txt;
         cell.detailTextLabel.textColor = self.theme.textColor;
     } else {
         NSDictionary *n = PBDict(self.notifications[r]);
@@ -3179,36 +3559,56 @@ static UIColor *PBProcessBadgeColor(NSString *name) {
     self.leaveBtn.hidden = listOnly;
     if (listOnly) self.modeBtn.hidden = YES;
     self.membersScroll.hidden = listOnly || barOnly || (self.members.count == 0);
-    self.channelsBox.hidden = listOnly || barOnly || (self.channels.count == 0);
+    self.serversScroll.hidden = listOnly || barOnly || (self.visibleGuilds.count <= 1);
+    self.channelsBox.hidden = listOnly || barOnly || (self.visibleGuilds.count == 0);
 
     if (listOnly) {
-        self.chatHeaderPill.frame = CGRectMake(b.origin.x, b.origin.y, b.size.width, 32.0f);
+        self.chatHeaderPill.frame = CGRectMake(b.origin.x, b.origin.y, b.size.width, 34.0f);
         self.chatHeaderLabel.frame = CGRectInset(self.chatHeaderPill.bounds, 12.0f, 4.0f);
-        CGRect lr = CGRectMake(b.origin.x, b.origin.y + 38.0f, b.size.width, MAX(20.0f, b.size.height - 38.0f));
+        CGRect lr = CGRectMake(b.origin.x, b.origin.y + 40.0f, b.size.width, MAX(20.0f, b.size.height - 40.0f));
         self.tableView.frame = lr;
         self.emptyLabel.frame = lr;
         return;
     }
 
-    // Top row: channel title left + circular/rounded icon toolbar right (matching Screenshot 3!)
-    CGFloat btnS = 32.0f;
-    CGFloat gap = 6.0f;
+    // Large, easy-to-tap control buttons (46x44 on wide cards, or full-width 46px tall row on narrow cards!)
     NSArray *btns = self.modeBtn.hidden
         ? @[ self.muteBtn, self.deafenBtn, self.leaveBtn ]
         : @[ self.muteBtn, self.deafenBtn, self.modeBtn, self.leaveBtn ];
-    CGFloat bx = CGRectGetMaxX(b) - (CGFloat)btns.count * btnS - (CGFloat)(btns.count - 1) * gap;
-    for (NSUInteger i = 0; i < btns.count; i++) {
-        UIButton *btn = btns[i];
-        btn.frame = CGRectMake(bx + (CGFloat)i * (btnS + gap), b.origin.y, btnS, btnS);
+    CGFloat gap = 8.0f;
+    CGFloat y = b.origin.y;
+
+    if (b.size.width >= 380.0f && !barOnly) {
+        CGFloat btnW = 48.0f;
+        CGFloat btnH = 44.0f;
+        CGFloat totalBtnsW = (CGFloat)btns.count * btnW + (CGFloat)(btns.count - 1) * gap;
+        CGFloat bx = CGRectGetMaxX(b) - totalBtnsW;
+        for (NSUInteger i = 0; i < btns.count; i++) {
+            ((UIButton *)btns[i]).frame = CGRectMake(bx + (CGFloat)i * (btnW + gap), y, btnW, btnH);
+        }
+        self.channelTitleLabel.frame = CGRectMake(b.origin.x, y + 10.0f, MAX(40.0f, bx - b.origin.x - 10.0f), 24.0f);
+        y += btnH + 10.0f;
+    } else {
+        self.channelTitleLabel.frame = CGRectMake(b.origin.x, y, b.size.width, 22.0f);
+        y += 26.0f;
+        CGFloat btnH = barOnly ? MAX(40.0f, MIN(56.0f, CGRectGetMaxY(b) - y)) : 44.0f;
+        CGFloat btnW = (b.size.width - gap * (CGFloat)(btns.count - 1)) / (CGFloat)btns.count;
+        for (NSUInteger i = 0; i < btns.count; i++) {
+            ((UIButton *)btns[i]).frame = CGRectMake(b.origin.x + (CGFloat)i * (btnW + gap), y, btnW, btnH);
+        }
+        y += btnH + 10.0f;
     }
-    self.channelTitleLabel.frame = CGRectMake(b.origin.x, b.origin.y + 4.0f, MAX(40.0f, bx - b.origin.x - 8.0f), 24.0f);
 
     if (barOnly) return;
 
-    CGFloat y = b.origin.y + btnS + 10.0f;
     if (!self.membersScroll.hidden) {
         self.membersScroll.frame = CGRectMake(b.origin.x, y, b.size.width, 34.0f);
-        y += 42.0f;
+        y += 40.0f;
+    }
+
+    if (!self.serversScroll.hidden) {
+        self.serversScroll.frame = CGRectMake(b.origin.x, y, b.size.width, 32.0f);
+        y += 38.0f;
     }
 
     CGRect boxRect = CGRectMake(b.origin.x, y, b.size.width, MAX(30.0f, CGRectGetMaxY(b) - y));

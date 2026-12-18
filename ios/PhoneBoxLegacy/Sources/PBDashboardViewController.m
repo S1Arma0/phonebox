@@ -385,6 +385,8 @@
 @property (nonatomic, assign) NSTimeInterval lastUserTouchTs;
 @property (nonatomic, assign) NSTimeInterval lastAutoRotateTs;
 @property (nonatomic, assign) NSTimeInterval lastFailoverTs;
+@property (nonatomic, assign) NSTimeInterval lastUSBSeenTs;
+@property (nonatomic, assign) BOOL usbTimeoutSleepActive;
 @end
 
 @implementation PBDashboardViewController
@@ -432,6 +434,7 @@
         };
         _lastUserTouchTs = [NSDate timeIntervalSinceReferenceDate];
         _lastAutoRotateTs = _lastUserTouchTs;
+        _lastUSBSeenTs = _lastUserTouchTs;
         if (computer) {
             _client = [[PBAgentClient alloc] initWithComputer:computer];
             _client.usbLink.delegate = self;
@@ -610,6 +613,8 @@
         [self fetchMedia];
     } else if ([feed isEqualToString:@"procs"]) {
         [self fetchProcs];
+    } else if ([feed isEqualToString:@"discordChat"]) {
+        [self fetchDiscordChat];
     } else if ([feed isEqualToString:@"obs"]) {
         [self fetchFeedForKey:@"obs"];
         [self fetchFeedForKey:@"obsDeck"];
@@ -840,7 +845,11 @@
 
 - (void)applicationDidBecomeActive {
     self.consecutiveStateFailures = 0;
-    self.lastUserTouchTs = [NSDate timeIntervalSinceReferenceDate];
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    self.lastUserTouchTs = now;
+    self.lastUSBSeenTs = now;
+    self.usbTimeoutSleepActive = NO;
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
     [self.client startUSB];
     [self startPolling];
 }
@@ -1258,12 +1267,28 @@
 - (void)onTickSecond {
     self.tickCounter += 1;
 
+    // 60-minute No-USB Auto-Sleep watchdog: releases iOS idleTimerDisabled + dims OLED screen
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (self.client.usbLink.isConnected || self.snapshot.viaUSB) {
+        self.lastUSBSeenTs = now;
+        if (self.usbTimeoutSleepActive) {
+            self.usbTimeoutSleepActive = NO;
+            [UIApplication sharedApplication].idleTimerDisabled = YES;
+        }
+    } else if (!self.usbTimeoutSleepActive && (now - self.lastUSBSeenTs) >= 3600.0) {
+        self.usbTimeoutSleepActive = YES;
+        [UIApplication sharedApplication].idleTimerDisabled = NO;
+    }
+
     for (PBWidgetCardView *w in self.allWidgets) {
         [w tickSecond];
     }
     [self.approvalOverlay tickSecond];
     [self updateNightOverlay];
     [self handlePageAutomation];
+
+    // While in USB-timeout sleep mode, avoid heavy background polling to save battery
+    if (self.usbTimeoutSleepActive) return;
 
     // 1 s: /api/state (and spectrum if visible on current page!)
     [self fetchState];
@@ -1276,8 +1301,9 @@
         [self fetchApprovals];
         if (self.needsDiscord) [self fetchDiscord];
     }
-    // 3 s: interactive real-time controls (OBS, Control Deck, Spotify, Lyrics)
+    // 3 s: interactive real-time controls (OBS, Control Deck, Spotify, Lyrics, Discord Chat)
     if (self.tickCounter % 3 == 0) {
+        if (self.needsDiscordChat) [self fetchDiscordChat];
         NSArray *fast = @[ @"obs", @"obsDeck", @"controls", @"spotify", @"lyrics" ];
         for (NSString *k in fast) {
             if ([self.neededFeeds containsObject:k]) [self fetchFeedForKey:k];
@@ -1287,10 +1313,9 @@
     if (self.needsMedia && (self.tickCounter % 4 == 0)) {
         [self fetchMedia];
     }
-    // 5 s: /api/procs, /api/discord/chat, Docker, Home Assistant, MQTT, Clipboard
+    // 5 s: /api/procs, Docker, Home Assistant, MQTT, Clipboard
     if (self.tickCounter % 5 == 0) {
         if (self.needsProcs) [self fetchProcs];
-        if (self.needsDiscordChat) [self fetchDiscordChat];
         NSArray *med = @[ @"docker", @"ha", @"mqtt", @"clipboard" ];
         for (NSString *k in med) {
             if ([self.neededFeeds containsObject:k]) [self fetchFeedForKey:k];
@@ -1945,7 +1970,15 @@
 
 - (void)usbLink:(PBUSBLink *)link didChangeConnected:(BOOL)connected {
     self.snapshot.viaUSB = connected;
-    if (connected) [self showToast:@"USB-Verbindung aktiv" isError:NO];
+    if (connected) {
+        self.lastUSBSeenTs = [NSDate timeIntervalSinceReferenceDate];
+        if (self.usbTimeoutSleepActive) {
+            self.usbTimeoutSleepActive = NO;
+            [UIApplication sharedApplication].idleTimerDisabled = YES;
+            [self updateNightOverlay];
+        }
+        [self showToast:@"USB-Verbindung aktiv" isError:NO];
+    }
     [self broadcastSnapshot];
 }
 
@@ -1981,19 +2014,21 @@
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     NSDictionary *nCfg = PBDict(self.snapshot.config[@"night"]);
     BOOL followLock = PBBool(nCfg[@"followLock"], NO) && PBBool(self.snapshot.state[@"sessionLocked"], NO);
-    BOOL shouldShow = (self.manualNightMode || [self isWithinNightSchedule] || followLock)
-                      && (now >= self.wakeUntilTs)
-                      && self.approvalOverlay.hidden
-                      && self.overviewOverlay.hidden;
+    BOOL shouldShow = self.usbTimeoutSleepActive
+                      || ((self.manualNightMode || [self isWithinNightSchedule] || followLock)
+                          && (now >= self.wakeUntilTs)
+                          && self.approvalOverlay.hidden
+                          && self.overviewOverlay.hidden);
 
     self.nightOverlay.hidden = !shouldShow;
     if (shouldShow) {
         if (!self.nightBrightnessDimmed) {
             self.savedBrightness = [UIScreen mainScreen].brightness;
             self.nightBrightnessDimmed = YES;
-            if (self.savedBrightness > 0.08f) {
-                [UIScreen mainScreen].brightness = 0.06f;
-            }
+        }
+        CGFloat targetBri = self.usbTimeoutSleepActive ? 0.0f : 0.06f;
+        if ([UIScreen mainScreen].brightness > targetBri + 0.02f) {
+            [UIScreen mainScreen].brightness = targetBri;
         }
         static NSDateFormatter *tFmt = nil;
         static NSDateFormatter *dFmt = nil;
@@ -2005,7 +2040,9 @@
         }
         NSDate *d = [NSDate date];
         self.nightClockLabel.text = [tFmt stringFromDate:d];
-        self.nightDateLabel.text = [dFmt stringFromDate:d];
+        self.nightDateLabel.text = self.usbTimeoutSleepActive
+            ? @"Kein USB seit 60 Min. — Ruhemodus (Tippen zum Aufwecken)"
+            : [dFmt stringFromDate:d];
     } else {
         [self restoreScreenBrightness];
     }
@@ -2013,7 +2050,11 @@
 
 - (void)onWakeFromNight {
     self.manualNightMode = NO;
-    self.wakeUntilTs = [NSDate timeIntervalSinceReferenceDate] + 30.0;
+    self.usbTimeoutSleepActive = NO;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    self.lastUSBSeenTs = now;
+    self.wakeUntilTs = now + 30.0;
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
     self.nightOverlay.hidden = YES;
     [self restoreScreenBrightness];
 }
@@ -2022,7 +2063,16 @@
 
 - (void)onOpenOptions:(UIButton *)sender {
     PBPairedComputer *cur = self.client.computer;
-    NSString *transport = self.client.usbLink.isConnected ? @"USB-Kabel aktiv" : (self.snapshot.online ? @"WLAN / Tailscale aktiv" : @"Offline");
+    NSString *transport = nil;
+    if (self.client.usbLink.isConnected) {
+        transport = @"USB-Kabel aktiv";
+    } else {
+        NSTimeInterval noUsbSec = MAX(0.0, [NSDate timeIntervalSinceReferenceDate] - self.lastUSBSeenTs);
+        NSInteger remMin = MAX(0, (NSInteger)ceil((3600.0 - noUsbSec) / 60.0));
+        transport = self.snapshot.online
+            ? [NSString stringWithFormat:@"WLAN · USB-Ruhemodus in %ld Min.", (long)remMin]
+            : [NSString stringWithFormat:@"Offline · Ruhemodus in %ld Min.", (long)remMin];
+    }
     NSString *msg = [NSString stringWithFormat:@"%@\nPrüfcode: %@ · %@",
                      cur.name ?: @"Unbekannt",
                      cur.checkCode ?: @"-",

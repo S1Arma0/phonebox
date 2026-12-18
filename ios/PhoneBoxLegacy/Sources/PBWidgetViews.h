@@ -30,6 +30,8 @@ FOUNDATION_EXPORT NSString * const PBRequestProcessKillNotification; // userInfo
 @property (nonatomic, copy) NSString *subtitle;
 @property (nonatomic, strong) UIColor *fillTintColor;
 @property (nonatomic, assign) NSTimeInterval holdDuration; // default 0.85s
+@property (nonatomic, copy) void (^onHoldStarted)(void);
+@property (nonatomic, copy) void (^onHoldCancelled)(void);
 @property (nonatomic, copy) void (^onHoldCompleted)(void);
 - (void)applyTheme:(PBTheme *)theme;
 @end

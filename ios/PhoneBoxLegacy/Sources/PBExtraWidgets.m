@@ -385,81 +385,165 @@
 
 @end
 
-#pragma mark - 2b. PBPowerControlsWidgetView (Hold-to-Confirm OLED Power Controls matching Screenshot 3)
+#pragma mark - 2b. PBPowerControlsWidgetView (Hold-to-Confirm OLED Power Controls with Server Lease >= 1500ms)
 
 @interface PBPowerControlsWidgetView : PBWidgetCardView
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) PBHoldButton *sleepBtn;
+@property (nonatomic, strong) PBHoldButton *hibernateBtn;
 @property (nonatomic, strong) PBHoldButton *restartBtn;
 @property (nonatomic, strong) PBHoldButton *shutdownBtn;
 @property (nonatomic, assign) BOOL allowPower;
+@property (nonatomic, assign) BOOL showHibernate;
+@property (nonatomic, copy) NSString *pendingOp;
+@property (nonatomic, copy) NSString *pendingLease;
+@property (nonatomic, assign) NSTimeInterval armedAtTs;
+@property (nonatomic, assign) BOOL waitingForLeaseCommit;
+@property (nonatomic, assign) NSInteger armSeq;
 @end
 
 @implementation PBPowerControlsWidgetView
+
+- (PBHoldButton *)makePowerBtn:(NSString *)title op:(NSString *)op label:(NSString *)label tint:(UIColor *)tint theme:(PBTheme *)theme {
+    __weak typeof(self) weakSelf = self;
+    PBHoldButton *b = [[PBHoldButton alloc] initWithFrame:CGRectZero];
+    b.title = title;
+    b.subtitle = @"2 Sek. gedrückt halten";
+    b.holdDuration = 1.75; // Server PowerConfirmations requires >= 1500ms and <= 6000ms
+    b.fillTintColor = tint;
+    [b applyTheme:theme];
+    b.onHoldStarted = ^{ [weakSelf armPowerOp:op]; };
+    b.onHoldCancelled = ^{ [weakSelf cancelPowerArm]; };
+    b.onHoldCompleted = ^{ [weakSelf commitPowerOp:op label:label]; };
+    return b;
+}
 
 - (instancetype)initWithSpec:(NSDictionary *)spec pageId:(NSString *)pageId theme:(PBTheme *)theme client:(PBAgentClient *)client {
     self = [super initWithSpec:spec pageId:pageId theme:theme client:client];
     if (self) {
         [self setHeaderTitle:@"LEISTUNGSSTEUERUNGEN" color:theme.mutedColor];
+        _showHibernate = PBBool(self.options[@"showHibernate"], NO);
 
         _scrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
         _scrollView.showsVerticalScrollIndicator = NO;
         [self addSubview:_scrollView];
 
-        __weak typeof(self) weakSelf = self;
-        _sleepBtn = [[PBHoldButton alloc] initWithFrame:CGRectZero];
-        _sleepBtn.title = @"Halten: Energiesparen";
-        _sleepBtn.subtitle = @"1 Sek. halten zum Ausführen";
-        _sleepBtn.fillTintColor = [theme.infoColor colorWithAlphaComponent:0.32f];
-        [_sleepBtn applyTheme:theme];
-        _sleepBtn.onHoldCompleted = ^{ [weakSelf executePowerOp:@"sleep" label:@"Energiesparen"]; };
+        _sleepBtn = [self makePowerBtn:@"Halten: Energiesparen" op:@"sleep" label:@"Energiesparen"
+                                  tint:[theme.infoColor colorWithAlphaComponent:0.35f] theme:theme];
         [_scrollView addSubview:_sleepBtn];
 
-        _restartBtn = [[PBHoldButton alloc] initWithFrame:CGRectZero];
-        _restartBtn.title = @"Halten: Neu starten";
-        _restartBtn.subtitle = @"1 Sek. halten zum Ausführen";
-        _restartBtn.fillTintColor = [theme.warnColor colorWithAlphaComponent:0.32f];
-        [_restartBtn applyTheme:theme];
-        _restartBtn.onHoldCompleted = ^{ [weakSelf executePowerOp:@"restart" label:@"Neu starten"]; };
+        if (_showHibernate) {
+            _hibernateBtn = [self makePowerBtn:@"Halten: Ruhezustand" op:@"hibernate" label:@"Ruhezustand"
+                                          tint:[theme.ramColor colorWithAlphaComponent:0.35f] theme:theme];
+            [_scrollView addSubview:_hibernateBtn];
+        }
+
+        _restartBtn = [self makePowerBtn:@"Halten: Neu starten" op:@"restart" label:@"Neu starten"
+                                    tint:[theme.warnColor colorWithAlphaComponent:0.35f] theme:theme];
         [_scrollView addSubview:_restartBtn];
 
-        _shutdownBtn = [[PBHoldButton alloc] initWithFrame:CGRectZero];
-        _shutdownBtn.title = @"Halten: Herunterfahren";
-        _shutdownBtn.subtitle = @"1 Sek. halten zum Ausführen";
-        _shutdownBtn.fillTintColor = [theme.errColor colorWithAlphaComponent:0.36f];
-        [_shutdownBtn applyTheme:theme];
-        _shutdownBtn.onHoldCompleted = ^{ [weakSelf executePowerOp:@"shutdown" label:@"Herunterfahren"]; };
+        _shutdownBtn = [self makePowerBtn:@"Halten: Herunterfahren" op:@"shutdown" label:@"Herunterfahren"
+                                     tint:[theme.errColor colorWithAlphaComponent:0.38f] theme:theme];
         [_scrollView addSubview:_shutdownBtn];
     }
     return self;
 }
 
-- (void)executePowerOp:(NSString *)op label:(NSString *)label {
-    NSString *armPath = [NSString stringWithFormat:@"/api/controls/command/power-arm?id=%@", PBPercentEncodeQueryValue(op)];
-    NSString *runPath = [NSString stringWithFormat:@"/api/controls/command/power?id=%@", PBPercentEncodeQueryValue(op)];
+- (void)cancelPowerArm {
+    self.armSeq += 1;
+    self.pendingOp = nil;
+    self.pendingLease = nil;
+    self.armedAtTs = 0;
+    self.waitingForLeaseCommit = NO;
+}
+
+- (void)armPowerOp:(NSString *)op {
+    self.armSeq += 1;
+    NSInteger seq = self.armSeq;
+    self.pendingOp = op;
+    self.pendingLease = nil;
+    self.armedAtTs = 0;
+    self.waitingForLeaseCommit = NO;
+
+    NSString *armPath = [NSString stringWithFormat:@"/api/controls/command/power-arm?id=%@&op=begin", PBPercentEncodeQueryValue(op)];
     __weak typeof(self) weakSelf = self;
     [self.client postJSON:armPath body:nil completion:^(NSInteger status, id json, NSError *err) {
-        if (status == 200) {
-            [weakSelf.client postJSON:runPath body:nil completion:^(NSInteger s2, id j2, NSError *e2) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (s2 == 200) [PBWidgetCardView postToast:[NSString stringWithFormat:@"PC: %@", label] isError:NO];
-                    else [PBWidgetCardView postToast:PBString(PBDict(j2)[@"error"], @"Energiesteuerung fehlgeschlagen") isError:YES];
-                });
-            }];
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [PBWidgetCardView postToast:PBString(PBDict(json)[@"error"], @"Energiesteuerung in Desktop-Einstellungen aktivieren") isError:YES];
-            });
-        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PBPowerControlsWidgetView *s = weakSelf;
+            if (!s || s.armSeq != seq) return;
+            NSDictionary *d = PBDict(json);
+            BOOL ok = (status == 200) && PBBool(d[@"ok"], NO);
+            NSString *lease = PBString(d[@"lease"], @"");
+            if (ok && lease.length > 0) {
+                s.pendingLease = lease;
+                s.armedAtTs = [NSDate timeIntervalSinceReferenceDate];
+                if (s.waitingForLeaseCommit) {
+                    [s commitPowerOp:op label:op];
+                }
+            } else {
+                NSString *msg = PBString(d[@"error"], @"Energiesteuerung in Desktop-Einstellungen aktivieren");
+                [PBWidgetCardView postToast:msg isError:YES];
+                s.waitingForLeaseCommit = NO;
+            }
+        });
     }];
 }
 
+- (void)commitPowerOp:(NSString *)op label:(NSString *)label {
+    if (![self.pendingOp isEqualToString:op]) return;
+    if (self.pendingLease.length == 0) {
+        // Arm reply is still in flight; commit as soon as it arrives
+        self.waitingForLeaseCommit = YES;
+        return;
+    }
+
+    NSString *lease = [self.pendingLease copy];
+    NSInteger seq = self.armSeq;
+    NSTimeInterval elapsed = [NSDate timeIntervalSinceReferenceDate] - self.armedAtTs;
+    // Server strictly enforces >= 1500ms after arming; pad to 1.60s so clock/network jitter never rejects it
+    NSTimeInterval waitSec = (elapsed < 1.60) ? (1.60 - elapsed) : 0.0;
+
+    self.pendingLease = nil;
+    self.waitingForLeaseCommit = NO;
+
+    __weak typeof(self) weakSelf = self;
+    void (^sendNow)(void) = ^{
+        PBPowerControlsWidgetView *s = weakSelf;
+        if (!s || s.armSeq != seq) return;
+        NSString *runPath = [NSString stringWithFormat:@"/api/controls/command/power?id=%@&lease=%@",
+                             PBPercentEncodeQueryValue(op),
+                             PBPercentEncodeQueryValue(lease)];
+        [s.client postJSON:runPath body:nil completion:^(NSInteger status, id json, NSError *err) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSDictionary *d = PBDict(json);
+                BOOL ok = (status == 200) && PBBool(d[@"ok"], NO);
+                if (ok) {
+                    [PBWidgetCardView postToast:[NSString stringWithFormat:@"PC: %@ ausgeführt", label] isError:NO];
+                } else {
+                    NSString *msg = PBString(d[@"error"], @"Energiesteuerung fehlgeschlagen");
+                    [PBWidgetCardView postToast:msg isError:YES];
+                }
+            });
+        }];
+    };
+
+    if (waitSec > 0.01) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waitSec * NSEC_PER_SEC)), dispatch_get_main_queue(), sendNow);
+    } else {
+        sendNow();
+    }
+}
+
 - (void)updateWithSnapshot:(PBPanelSnapshot *)snapshot {
+    NSDictionary *ctrlState = PBDict([snapshot feedForKey:@"controls"]);
     NSDictionary *ctrlCfg = PBDict(snapshot.config[@"controls"]);
-    BOOL allowed = PBBool(ctrlCfg[@"allowPower"], NO);
+    BOOL allowed = (ctrlState[@"allowPower"] != nil)
+        ? PBBool(ctrlState[@"allowPower"], NO)
+        : PBBool(ctrlCfg[@"allowPower"], NO);
     self.allowPower = allowed;
-    NSString *hint = allowed ? @"1 Sek. halten zum Ausführen" : @"Energiesteuerung in Desktop-Einstellungen aktivieren";
+    NSString *hint = allowed ? @"2 Sek. gedrückt halten" : @"Energiesteuerung in Desktop-Einstellungen aktivieren";
     self.sleepBtn.subtitle = hint;
+    self.hibernateBtn.subtitle = hint;
     self.restartBtn.subtitle = hint;
     self.shutdownBtn.subtitle = hint;
 }
@@ -469,12 +553,19 @@
     CGRect b = [self contentBounds];
     self.scrollView.frame = b;
     CGFloat w = b.size.width;
-    CGFloat btnH = 62.0f;
+    NSMutableArray *list = [NSMutableArray arrayWithObject:self.sleepBtn];
+    if (self.hibernateBtn) [list addObject:self.hibernateBtn];
+    [list addObject:self.restartBtn];
+    [list addObject:self.shutdownBtn];
+
     CGFloat gap = 8.0f;
-    self.sleepBtn.frame = CGRectMake(0, 0, w, btnH);
-    self.restartBtn.frame = CGRectMake(0, btnH + gap, w, btnH);
-    self.shutdownBtn.frame = CGRectMake(0, (btnH + gap) * 2.0f, w, btnH);
-    self.scrollView.contentSize = CGSizeMake(w, btnH * 3.0f + gap * 2.0f + 4.0f);
+    CGFloat btnH = MAX(56.0f, MIN(68.0f, (b.size.height - gap * (CGFloat)(list.count - 1)) / (CGFloat)list.count));
+    CGFloat y = 0.0f;
+    for (PBHoldButton *btn in list) {
+        btn.frame = CGRectMake(0, y, w, btnH);
+        y += btnH + gap;
+    }
+    self.scrollView.contentSize = CGSizeMake(w, MAX(b.size.height, y));
 }
 
 @end
@@ -555,10 +646,12 @@
     if (query.length > 0) [path appendFormat:@"?%@", query];
     [self.client postJSON:path body:nil completion:^(NSInteger status, id json, NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (status == 200) {
+            NSDictionary *d = PBDict(json);
+            BOOL ok = (status == 200) && (d[@"ok"] == nil || PBBool(d[@"ok"], YES));
+            if (ok) {
                 [[NSNotificationCenter defaultCenter] postNotificationName:PBRefreshFeedNotification object:nil userInfo:@{ @"feed": @"controls" }];
             } else {
-                [PBWidgetCardView postToast:PBString(PBDict(json)[@"error"], @"Control command failed") isError:YES];
+                [PBWidgetCardView postToast:PBString(d[@"error"], @"Steuerbefehl fehlgeschlagen") isError:YES];
             }
         });
     }];

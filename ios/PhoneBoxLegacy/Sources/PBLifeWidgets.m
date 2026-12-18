@@ -1555,7 +1555,7 @@ static NSString *PBFormatHourMin(double h) {
     if ([type isEqualToString:@"sun"] || [type isEqualToString:@"moon"] || [type isEqualToString:@"quote"]) {
         return [[PBSunMoonQuoteWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
-    if ([type isEqualToString:@"button"] || [type isEqualToString:@"pagebuttons"] || [type isEqualToString:@"pcswitch"] || [type isEqualToString:@"label"] || [type isEqualToString:@"rules"]) {
+    if ([type isEqualToString:@"pagebuttons"] || [type isEqualToString:@"pcswitch"] || [type isEqualToString:@"label"] || [type isEqualToString:@"rules"]) {
         return [[PBNavigationWidgetView alloc] initWithSpec:spec pageId:pageId theme:theme client:client];
     }
     if ([type isEqualToString:@"photos"] || [type isEqualToString:@"camera"] || [type isEqualToString:@"image"]) {
