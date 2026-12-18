@@ -1,6 +1,6 @@
 Package: net.oxog.phonebox.legacy
 Name: PhoneBox Legacy
-Version: 0.3.1
+Version: 0.3.2
 Architecture: iphoneos-arm
 Description: Lightweight native Objective-C PhoneBox desk panel for 32-bit iOS 8.4.1 devices (iPad mini 1 / Apple A5, 512 MB RAM). Supports TLS 1.2 SHA-256 certificate pinning, Wi-Fi/Tailscale and USB cable relay without WebView overhead.
 Maintainer: PhoneBox Legacy

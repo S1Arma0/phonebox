@@ -387,6 +387,7 @@
 @property (nonatomic, assign) NSTimeInterval lastFailoverTs;
 @property (nonatomic, assign) NSTimeInterval lastUSBSeenTs;
 @property (nonatomic, assign) BOOL usbTimeoutSleepActive;
+@property (nonatomic, assign) NSInteger connectionGeneration;
 @end
 
 @implementation PBDashboardViewController
@@ -516,14 +517,20 @@
     [self.view addSubview:_pageBadgeButton];
 
     _offlineBanner = [[UILabel alloc] initWithFrame:CGRectZero];
-    _offlineBanner.text = @"PC nicht verbunden — warte auf Agent…";
-    _offlineBanner.font = [PBTheme mediumFontOfSize:12.5f];
+    _offlineBanner.text = @"Offline · USB startet… (Tippen für Details)";
+    _offlineBanner.font = [PBTheme mediumFontOfSize:11.5f];
     _offlineBanner.textColor = [UIColor colorWithRed:254/255.0f green:202/255.0f blue:202/255.0f alpha:1.0f];
-    _offlineBanner.backgroundColor = [UIColor colorWithRed:90/255.0f green:18/255.0f blue:18/255.0f alpha:0.92f];
+    _offlineBanner.backgroundColor = [UIColor colorWithRed:90/255.0f green:18/255.0f blue:18/255.0f alpha:0.94f];
     _offlineBanner.textAlignment = NSTextAlignmentCenter;
-    _offlineBanner.layer.cornerRadius = 8.0f;
+    _offlineBanner.numberOfLines = 2;
+    _offlineBanner.layer.cornerRadius = 10.0f;
+    _offlineBanner.layer.borderWidth = 1.0f;
+    _offlineBanner.layer.borderColor = [UIColor colorWithRed:248/255.0f green:113/255.0f blue:113/255.0f alpha:0.45f].CGColor;
     _offlineBanner.clipsToBounds = YES;
+    _offlineBanner.userInteractionEnabled = YES;
     _offlineBanner.hidden = YES;
+    UITapGestureRecognizer *offlineTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onTapOfflineBanner:)];
+    [_offlineBanner addGestureRecognizer:offlineTap];
     [self.view addSubview:_offlineBanner];
 
     _toastBanner = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -832,6 +839,10 @@
     self.lastWeatherTs = 0;
     self.lastPublicFeedsTs = 0;
     self.consecutiveStateFailures = 0;
+    self.connectionGeneration += 1;
+    self.configInFlight = NO;
+    self.stateInFlight = NO;
+    self.approvalsInFlight = NO;
     self.offlineBanner.hidden = YES;
     self.wallpaperView.image = nil;
     self.wallpaperView.hidden = YES;
@@ -840,17 +851,23 @@
 
     [self buildFallbackLayout];
     [self.client startUSB];
+    [self updateOfflineBannerText];
     [self startPolling];
 }
 
 - (void)applicationDidBecomeActive {
     self.consecutiveStateFailures = 0;
+    self.connectionGeneration += 1;
+    self.configInFlight = NO;
+    self.stateInFlight = NO;
+    self.approvalsInFlight = NO;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     self.lastUserTouchTs = now;
     self.lastUSBSeenTs = now;
     self.usbTimeoutSleepActive = NO;
     [UIApplication sharedApplication].idleTimerDisabled = YES;
     [self.client startUSB];
+    [self updateOfflineBannerText];
     [self startPolling];
 }
 
@@ -1155,9 +1172,9 @@
     self.pageControl.frame = CGRectMake(20.0f, h - 28.0f, w - 40.0f, 26.0f);
     [self layoutPageBadge];
 
-    CGFloat bannerW = MIN(360.0f, w - 40.0f);
-    self.offlineBanner.frame = CGRectMake((w - bannerW) * 0.5f, 10.0f, bannerW, 28.0f);
-    self.toastBanner.frame = CGRectMake((w - MIN(440.0f, w - 48.0f)) * 0.5f, 44.0f, MIN(440.0f, w - 48.0f), 38.0f);
+    CGFloat bannerW = MIN(520.0f, w - 32.0f);
+    self.offlineBanner.frame = CGRectMake((w - bannerW) * 0.5f, 10.0f, bannerW, 38.0f);
+    self.toastBanner.frame = CGRectMake((w - MIN(440.0f, w - 48.0f)) * 0.5f, 52.0f, MIN(440.0f, w - 48.0f), 38.0f);
     self.approvalOverlay.frame = self.view.bounds;
 
     self.overviewOverlay.frame = self.view.bounds;
@@ -1301,8 +1318,10 @@
         [self fetchApprovals];
         if (self.needsDiscord) [self fetchDiscord];
     }
-    // 3 s: interactive real-time controls (OBS, Control Deck, Spotify, Lyrics, Discord Chat)
+    // 3 s: interactive real-time controls (OBS, Control Deck, Spotify, Lyrics, Discord Chat) + USB pipe check
     if (self.tickCounter % 3 == 0) {
+        [self.client.usbLink checkPipes];
+        if (!self.snapshot.online) [self updateOfflineBannerText];
         if (self.needsDiscordChat) [self fetchDiscordChat];
         NSArray *fast = @[ @"obs", @"obsDeck", @"controls", @"spotify", @"lyrics" ];
         for (NSString *k in fast) {
@@ -1415,11 +1434,12 @@
 - (void)fetchConfig {
     if (self.configInFlight || !self.client) return;
     self.configInFlight = YES;
+    NSInteger gen = self.connectionGeneration;
     __weak typeof(self) weakSelf = self;
     [self.client getJSON:@"/api/config" completion:^(NSInteger status, id json, NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
             PBDashboardViewController *s = weakSelf;
-            if (!s) return;
+            if (!s || gen != s.connectionGeneration) return;
             s.configInFlight = NO;
             NSDictionary *root = PBDict(json);
             NSDictionary *cfg = PBDict(root[@"config"]);
@@ -1468,6 +1488,7 @@
 - (void)fetchState {
     if (self.stateInFlight || !self.client) return;
     self.stateInFlight = YES;
+    NSInteger gen = self.connectionGeneration;
     NSString *path = self.hasEventSeq
         ? [NSString stringWithFormat:@"/api/state?ev=%lld", self.lastEventSeq]
         : @"/api/state";
@@ -1475,7 +1496,7 @@
     [self.client getJSON:path completion:^(NSInteger status, id json, NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
             PBDashboardViewController *s = weakSelf;
-            if (!s) return;
+            if (!s || gen != s.connectionGeneration) return;
             s.stateInFlight = NO;
             NSDictionary *st = PBDict(json);
             if (status == 200 && st) {
@@ -1517,8 +1538,10 @@
                 [s broadcastSnapshot];
             } else {
                 s.consecutiveStateFailures += 1;
-                if (s.consecutiveStateFailures >= 3) {
+                NSInteger threshold = (s.client.computer.hosts.count == 0) ? 2 : 3;
+                if (s.consecutiveStateFailures >= threshold || s.client.usbLink.rejectedHandshakes > 0) {
                     s.snapshot.online = NO;
+                    [s updateOfflineBannerText];
                     s.offlineBanner.hidden = NO;
                     [s broadcastSnapshot];
                 }
@@ -1968,18 +1991,50 @@
     [self.client postJSON:path body:nil completion:nil];
 }
 
+- (void)updateOfflineBannerText {
+    NSString *usbMsg = self.client.usbLink.lastStatusMessage ?: @"USB wartet";
+    NSString *errMsg = self.client.lastErrorSummary;
+    if (self.client.usbLink.rejectedHandshakes > 0) {
+        self.offlineBanner.text = @"USB-Token stimmt nicht überein — hier tippen zum Neu-Koppeln (ohne WLAN)";
+        if (!self.snapshot.online) self.offlineBanner.hidden = NO;
+    } else if (errMsg.length > 0 && ![errMsg isEqualToString:usbMsg]) {
+        self.offlineBanner.text = [NSString stringWithFormat:@"%@ · %@  (Tippen)", usbMsg, errMsg];
+    } else {
+        self.offlineBanner.text = [NSString stringWithFormat:@"%@  (Tippen für Optionen)", usbMsg];
+    }
+}
+
+- (void)onTapOfflineBanner:(UITapGestureRecognizer *)gr {
+    [self onOpenOptions:self.offlineBanner];
+}
+
 - (void)usbLink:(PBUSBLink *)link didChangeConnected:(BOOL)connected {
     self.snapshot.viaUSB = connected;
     if (connected) {
         self.lastUSBSeenTs = [NSDate timeIntervalSinceReferenceDate];
+        self.consecutiveStateFailures = 0;
         if (self.usbTimeoutSleepActive) {
             self.usbTimeoutSleepActive = NO;
             [UIApplication sharedApplication].idleTimerDisabled = YES;
             [self updateNightOverlay];
         }
+        // Immediately abort any stalled cross-router Wi-Fi probes and pull live data over USB!
+        [self.client cancelNonUSBRequests];
+        self.connectionGeneration += 1;
+        self.configInFlight = NO;
+        self.stateInFlight = NO;
+        self.approvalsInFlight = NO;
         [self showToast:@"USB-Verbindung aktiv" isError:NO];
+        [self fetchConfig];
+        [self fetchState];
+        [self fetchApprovals];
     }
+    [self updateOfflineBannerText];
     [self broadcastSnapshot];
+}
+
+- (void)usbLinkDidUpdateStatus:(PBUSBLink *)link {
+    [self updateOfflineBannerText];
 }
 
 #pragma mark - Night Mode & Screen Brightness
@@ -2061,22 +2116,24 @@
 
 #pragma mark - Options Menu (iPad-safe Popover!)
 
-- (void)onOpenOptions:(UIButton *)sender {
+- (void)onOpenOptions:(UIView *)sender {
     PBPairedComputer *cur = self.client.computer;
-    NSString *transport = nil;
-    if (self.client.usbLink.isConnected) {
-        transport = @"USB-Kabel aktiv";
-    } else {
+    NSString *usbStatus = self.client.usbLink.lastStatusMessage ?: @"USB inaktiv";
+    NSString *errLine = self.client.lastErrorSummary.length > 0
+        ? [NSString stringWithFormat:@"\nStatus: %@", self.client.lastErrorSummary]
+        : @"";
+    NSString *sleepNote = @"";
+    if (!self.client.usbLink.isConnected) {
         NSTimeInterval noUsbSec = MAX(0.0, [NSDate timeIntervalSinceReferenceDate] - self.lastUSBSeenTs);
         NSInteger remMin = MAX(0, (NSInteger)ceil((3600.0 - noUsbSec) / 60.0));
-        transport = self.snapshot.online
-            ? [NSString stringWithFormat:@"WLAN · USB-Ruhemodus in %ld Min.", (long)remMin]
-            : [NSString stringWithFormat:@"Offline · Ruhemodus in %ld Min.", (long)remMin];
+        sleepNote = [NSString stringWithFormat:@" · Ruhemodus in %ld Min.", (long)remMin];
     }
-    NSString *msg = [NSString stringWithFormat:@"%@\nPrüfcode: %@ · %@",
+    NSString *msg = [NSString stringWithFormat:@"%@ (Prüfcode: %@)\n%@%@%@",
                      cur.name ?: @"Unbekannt",
                      cur.checkCode ?: @"-",
-                     transport];
+                     usbStatus,
+                     sleepNote,
+                     errLine];
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"PhoneBox Legacy"
                                                                    message:msg
@@ -2088,10 +2145,25 @@
         }]];
     }
 
+    [sheet addAction:[UIAlertAction actionWithTitle:@"USB-Verbindung neu starten" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self.client stopUSB];
+        [self.client cancelNonUSBRequests];
+        self.connectionGeneration += 1;
+        self.configInFlight = NO;
+        self.stateInFlight = NO;
+        [self showToast:@"Starte USB-Relay neu…" isError:NO];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self.client startUSB];
+            [self updateOfflineBannerText];
+        });
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"Layout & Daten neu laden" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         self.loadedConfigVersion = nil;
         self.lastLayoutKey = nil;
         self.loadedWallpaperRev = nil;
+        self.configInFlight = NO;
+        self.stateInFlight = NO;
         [self fetchConfig];
         [self fetchState];
         [self fetchWeatherIfDue:YES];
@@ -2117,7 +2189,7 @@
         }]];
     }
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Weiteren PC koppeln…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"PC koppeln (QR / Ohne WLAN per USB)…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self.delegate dashboardDidRequestPairing:self allowsCancel:YES];
     }]];
 
@@ -2138,9 +2210,10 @@
     // CRITICAL on iPad (iOS 8+): Popover anchor prevents NSGenericException crash!
     UIPopoverPresentationController *pop = sheet.popoverPresentationController;
     if (pop) {
-        pop.sourceView = sender;
-        pop.sourceRect = sender.bounds;
-        pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
+        UIView *anchor = sender ?: self.pageControl.menuButton ?: self.view;
+        pop.sourceView = anchor;
+        pop.sourceRect = anchor.bounds;
+        pop.permittedArrowDirections = (anchor == self.offlineBanner) ? UIPopoverArrowDirectionUp : UIPopoverArrowDirectionDown;
     }
 
     [self presentViewController:sheet animated:YES completion:nil];

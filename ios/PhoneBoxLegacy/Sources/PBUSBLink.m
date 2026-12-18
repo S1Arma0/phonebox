@@ -17,6 +17,7 @@ const uint16_t PBUSBProxyPort = 8767;
 
 static const NSUInteger PBUSBMaxIdlePipes = 12;
 static const int PBUSBHandshakeTimeoutMs = 10000;
+static const NSTimeInterval PBUSBGracePeriodSec = 3.0;
 
 @interface PBUSBLink ()
 @property (nonatomic, copy) NSString *token;
@@ -26,8 +27,16 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
 @property (nonatomic, assign) int hostListenFd;
 @property (nonatomic, assign) int proxyListenFd;
 @property (nonatomic, assign) NSInteger activeSessions;
-@property (nonatomic, assign) BOOL running;
-@property (nonatomic, assign, readwrite) BOOL isConnected;
+@property (atomic, assign) BOOL running;
+@property (nonatomic, assign) NSTimeInterval lastTransportSeenTs;
+@property (nonatomic, assign) BOOL graceCheckScheduled;
+@property (atomic, assign, readwrite) BOOL isConnected;
+@property (atomic, assign, readwrite) BOOL hostListening;
+@property (atomic, assign, readwrite) NSInteger idlePipeCount;
+@property (atomic, assign, readwrite) NSInteger activeSessionCount;
+@property (atomic, assign, readwrite) NSInteger totalHandshakes;
+@property (atomic, assign, readwrite) NSInteger rejectedHandshakes;
+@property (atomic, copy, readwrite) NSString *lastStatusMessage;
 @end
 
 @implementation PBUSBLink
@@ -41,6 +50,7 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
         _idlePipeFds = [NSMutableArray array];
         _hostListenFd = -1;
         _proxyListenFd = -1;
+        _lastStatusMessage = @"USB startet…";
     }
     return self;
 }
@@ -50,11 +60,22 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
 }
 
 - (void)start {
-    if (self.token.length == 0) return;
+    if (self.token.length == 0) {
+        self.lastStatusMessage = @"Kein USB-Token vorhanden";
+        return;
+    }
     dispatch_async(self.stateQueue, ^{
-        if (self.running) return;
+        if (self.running) {
+            [self ensureHostListenerLocked];
+            [self updateConnectedLocked];
+            return;
+        }
         self.running = YES;
+        self.rejectedHandshakes = 0;
+        self.lastTransportSeenTs = 0;
+        self.graceCheckScheduled = NO;
         [self ensureHostListenerLocked];
+        [self refreshStatusLockedAndNotify:YES];
     });
 }
 
@@ -62,6 +83,8 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
     dispatch_async(self.stateQueue, ^{
         if (!self.running) return;
         self.running = NO;
+        self.lastTransportSeenTs = 0;
+        self.graceCheckScheduled = NO;
         if (self.hostListenFd >= 0) {
             shutdown(self.hostListenFd, SHUT_RDWR);
             close(self.hostListenFd);
@@ -74,6 +97,16 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
             close(fd);
         }
         [self.idlePipeFds removeAllObjects];
+        [self updateConnectedLocked];
+    });
+}
+
+- (void)checkPipes {
+    dispatch_async(self.stateQueue, ^{
+        if (!self.running) return;
+        if (self.hostListenFd < 0) {
+            [self ensureHostListenerLocked];
+        }
         [self updateConnectedLocked];
     });
 }
@@ -96,6 +129,7 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
+    addr.sin_len = sizeof(addr);
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -193,12 +227,14 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
     if (!self.running || self.hostListenFd >= 0) return;
     int fd = [PBUSBLink openLoopbackListenerOnPort:PBUSBHostPort];
     if (fd < 0) {
+        [self refreshStatusLockedAndNotify:YES];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), self.stateQueue, ^{
             [self ensureHostListenerLocked];
         });
         return;
     }
     self.hostListenFd = fd;
+    [self refreshStatusLockedAndNotify:YES];
     int listenFd = fd;
     dispatch_async(self.ioQueue, ^{
         while (YES) {
@@ -265,6 +301,43 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
     }
 }
 
+- (void)refreshStatusLockedAndNotify:(BOOL)forceNotify {
+    self.hostListening = (self.hostListenFd >= 0);
+    self.idlePipeCount = (NSInteger)self.idlePipeFds.count;
+    self.activeSessionCount = self.activeSessions;
+
+    NSString *msg = nil;
+    if (!self.running) {
+        msg = @"USB gestoppt";
+    } else if (self.hostListenFd < 0) {
+        msg = @"USB-Port 8765 belegt — versuche erneut…";
+    } else if (self.isConnected) {
+        if (self.idlePipeFds.count == 0 && self.activeSessions == 0) {
+            msg = @"USB aktiv (warte auf Pipe…)";
+        } else {
+            msg = [NSString stringWithFormat:@"USB aktiv (%ld Pipes, %ld aktiv)",
+                   (long)self.idlePipeFds.count, (long)self.activeSessions];
+        }
+    } else if (self.rejectedHandshakes > 0) {
+        msg = @"USB-Token falsch — bitte neu koppeln!";
+    } else {
+        msg = @"USB bereit (Port 8765) — warte auf PC-Agent";
+    }
+
+    BOOL changed = ![msg isEqualToString:self.lastStatusMessage];
+    if (changed) {
+        self.lastStatusMessage = msg;
+    }
+    if (changed || forceNotify) {
+        id<PBUSBLinkDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(usbLinkDidUpdateStatus:)]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [delegate usbLinkDidUpdateStatus:self];
+            });
+        }
+    }
+}
+
 - (void)updateConnectedLocked {
     // Prune dead idle pipes first
     for (NSInteger i = (NSInteger)self.idlePipeFds.count - 1; i >= 0; i--) {
@@ -275,19 +348,43 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
         }
     }
 
-    BOOL hasTransport = self.running && (self.idlePipeFds.count > 0 || self.activeSessions > 0);
-    if (hasTransport) {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    BOOL rawHasTransport = self.running && (self.idlePipeFds.count > 0 || self.activeSessions > 0);
+    if (rawHasTransport) {
+        self.lastTransportSeenTs = now;
+    }
+
+    // Brief anti-flicker grace window: keep 127.0.0.1:8767 open during momentary pipe replenishment
+    // so PBAgentClient does not bounce back onto unreachable Wi-Fi IPs.
+    BOOL withinGrace = self.running && self.isConnected && self.lastTransportSeenTs > 0.0
+                       && ((now - self.lastTransportSeenTs) < PBUSBGracePeriodSec);
+    BOOL effectiveConnected = rawHasTransport || withinGrace;
+
+    if (withinGrace && !rawHasTransport && !self.graceCheckScheduled) {
+        self.graceCheckScheduled = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), self.stateQueue, ^{
+            self.graceCheckScheduled = NO;
+            [self updateConnectedLocked];
+        });
+    }
+
+    if (effectiveConnected) {
         [self ensureProxyListenerLocked];
     } else {
         [self closeProxyListenerLocked];
     }
 
-    if (self.isConnected != hasTransport) {
-        self.isConnected = hasTransport;
+    BOOL changed = (self.isConnected != effectiveConnected);
+    if (changed) {
+        self.isConnected = effectiveConnected;
+    }
+    [self refreshStatusLockedAndNotify:changed];
+
+    if (changed) {
         id<PBUSBLinkDelegate> delegate = self.delegate;
         if ([delegate respondsToSelector:@selector(usbLink:didChangeConnected:)]) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [delegate usbLink:self didChangeConnected:hasTransport];
+                [delegate usbLink:self didChangeConnected:effectiveConnected];
             });
         }
     }
@@ -315,6 +412,10 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
     NSString *expectedHex = [PBUSBLink hmacSHA256HexWithToken:self.token nonce:nonce];
     if (![PBPinnedSession constantTimeEqualString:[givenHex lowercaseString] toString:expectedHex]) {
         close(pipeFd);
+        dispatch_async(self.stateQueue, ^{
+            self.rejectedHandshakes += 1;
+            [self refreshStatusLockedAndNotify:YES];
+        });
         return;
     }
 
@@ -323,6 +424,8 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
             close(pipeFd);
             return;
         }
+        self.totalHandshakes += 1;
+        self.rejectedHandshakes = 0;
         // Evict oldest pipe if pool is full
         while (self.idlePipeFds.count >= PBUSBMaxIdlePipes) {
             int oldFd = [self.idlePipeFds[0] intValue];
@@ -341,9 +444,11 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
         __block BOOL stillRunning = NO;
         dispatch_sync(self.stateQueue, ^{
             stillRunning = self.running;
+            // Pop newest pipe first (LIFO, matching USBLink.swift) for freshest connection
             while (self.idlePipeFds.count > 0) {
-                int candidate = [self.idlePipeFds[0] intValue];
-                [self.idlePipeFds removeObjectAtIndex:0];
+                NSUInteger lastIdx = self.idlePipeFds.count - 1;
+                int candidate = [self.idlePipeFds[lastIdx] intValue];
+                [self.idlePipeFds removeObjectAtIndex:lastIdx];
                 if ([PBUSBLink isSocketStillAlive:candidate]) {
                     foundFd = candidate;
                     self.activeSessions += 1;
@@ -386,7 +491,7 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
     BOOL localOpen = YES;
     BOOL pipeOpen = YES;
 
-    while (localOpen && pipeOpen) {
+    while (localOpen && pipeOpen && self.running) {
         pfds[0].fd = localFd;
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
@@ -394,12 +499,12 @@ static const int PBUSBHandshakeTimeoutMs = 10000;
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
 
-        int rc = poll(pfds, 2, 30000);
+        int rc = poll(pfds, 2, 2000);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (rc == 0) continue; // Keep-alive idle
+        if (rc == 0) continue; // Keep-alive idle; loop checks self.running
 
         if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = recv(localFd, buf, sizeof(buf), 0);

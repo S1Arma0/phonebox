@@ -10,6 +10,7 @@
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subtitleLabel;
 @property (nonatomic, strong) UIButton *scanButton;
+@property (nonatomic, strong) UIButton *usbManualButton;
 @property (nonatomic, strong) UITextField *linkField;
 @property (nonatomic, strong) UIButton *pasteButton;
 @property (nonatomic, strong) UIButton *pairLinkButton;
@@ -26,6 +27,7 @@
 @property (nonatomic, assign) BOOL handlingScan;
 
 @property (nonatomic, strong) PBPairLink *pendingDeepLink;
+@property (nonatomic, strong) PBPairedComputer *pendingOfflineComputer;
 @end
 
 @implementation PBPairingViewController
@@ -50,8 +52,8 @@
     [_cardView addSubview:_titleLabel];
 
     _subtitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    _subtitleLabel.text = @"Aktiviere am PC unter Einstellungen → Wi-Fi & Tailscale das WLAN-Pairing, wähle „Pair a phone over Wi-Fi“ und scanne den QR-Code oder füge den Link ein.";
-    _subtitleLabel.font = [PBTheme regularFontOfSize:14.0f];
+    _subtitleLabel.text = @"Scanne den QR-Code (WLAN oder Offline-USB), füge einen Link/JSON ein oder kopple direkt ohne WLAN per USB-Kabel.";
+    _subtitleLabel.font = [PBTheme regularFontOfSize:13.5f];
     _subtitleLabel.textColor = self.theme.mutedColor;
     _subtitleLabel.textAlignment = NSTextAlignmentCenter;
     _subtitleLabel.numberOfLines = 0;
@@ -60,16 +62,27 @@
     _scanButton = [UIButton buttonWithType:UIButtonTypeSystem];
     [_scanButton setTitle:@"QR-Code mit Kamera scannen" forState:UIControlStateNormal];
     [_scanButton setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
-    _scanButton.titleLabel.font = [PBTheme boldFontOfSize:16.0f];
+    _scanButton.titleLabel.font = [PBTheme boldFontOfSize:15.5f];
     _scanButton.backgroundColor = self.theme.cpuColor;
     _scanButton.layer.cornerRadius = 10.0f;
     [_scanButton addTarget:self action:@selector(onStartScanner) forControlEvents:UIControlEventTouchUpInside];
     [_cardView addSubview:_scanButton];
 
+    _usbManualButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_usbManualButton setTitle:@"Ohne WLAN (per USB) manuell koppeln" forState:UIControlStateNormal];
+    [_usbManualButton setTitleColor:self.theme.textColor forState:UIControlStateNormal];
+    _usbManualButton.titleLabel.font = [PBTheme boldFontOfSize:15.0f];
+    _usbManualButton.backgroundColor = self.theme.petrolColor;
+    _usbManualButton.layer.cornerRadius = 10.0f;
+    _usbManualButton.layer.borderWidth = 1.0f;
+    _usbManualButton.layer.borderColor = [self.theme.infoColor colorWithAlphaComponent:0.55f].CGColor;
+    [_usbManualButton addTarget:self action:@selector(onManualUSBPairing) forControlEvents:UIControlEventTouchUpInside];
+    [_cardView addSubview:_usbManualButton];
+
     _linkField = [[UITextField alloc] initWithFrame:CGRectZero];
     _linkField.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.06f];
     _linkField.textColor = self.theme.textColor;
-    _linkField.font = [PBTheme monoFontOfSize:12.5f];
+    _linkField.font = [PBTheme monoFontOfSize:12.0f];
     _linkField.layer.cornerRadius = 8.0f;
     _linkField.layer.borderWidth = 1.0f;
     _linkField.layer.borderColor = self.theme.borderColor.CGColor;
@@ -78,7 +91,7 @@
     _linkField.clearButtonMode = UITextFieldViewModeWhileEditing;
     _linkField.returnKeyType = UIReturnKeyGo;
     _linkField.delegate = self;
-    _linkField.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"  https://ersinkoc.github.io/phonebox/pair/#... oder phonebox://pair?..."
+    _linkField.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"  phonebox-usb://... , phonebox://... oder JSON einfügen"
                                                                        attributes:@{ NSForegroundColorAttributeName: self.theme.dimColor }];
     [_cardView addSubview:_linkField];
 
@@ -126,6 +139,12 @@
         dispatch_async(dispatch_get_main_queue(), ^{
             [self presentConfirmationForPairLink:l];
         });
+    } else if (self.pendingOfflineComputer) {
+        PBPairedComputer *pc = self.pendingOfflineComputer;
+        self.pendingOfflineComputer = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self presentConfirmationForOfflineUSBComputer:pc];
+        });
     }
 }
 
@@ -138,15 +157,16 @@
     CGFloat w = self.view.bounds.size.width;
     CGFloat h = self.view.bounds.size.height;
     CGFloat cw = MIN(560.0f, w - 40.0f);
-    CGFloat ch = self.allowsCancel ? 410.0f : 370.0f;
-    self.cardView.frame = CGRectMake((w - cw) * 0.5f, MAX(24.0f, (h - ch) * 0.45f), cw, ch);
+    CGFloat ch = self.allowsCancel ? 462.0f : 422.0f;
+    self.cardView.frame = CGRectMake((w - cw) * 0.5f, MAX(20.0f, (h - ch) * 0.45f), cw, ch);
 
     CGFloat pad = 24.0f;
     CGFloat iw = cw - pad * 2.0f;
-    CGFloat y = 24.0f;
-    self.titleLabel.frame = CGRectMake(pad, y, iw, 30.0f); y += 38.0f;
-    self.subtitleLabel.frame = CGRectMake(pad, y, iw, 58.0f); y += 68.0f;
-    self.scanButton.frame = CGRectMake(pad, y, iw, 46.0f); y += 60.0f;
+    CGFloat y = 22.0f;
+    self.titleLabel.frame = CGRectMake(pad, y, iw, 30.0f); y += 36.0f;
+    self.subtitleLabel.frame = CGRectMake(pad, y, iw, 48.0f); y += 56.0f;
+    self.scanButton.frame = CGRectMake(pad, y, iw, 44.0f); y += 54.0f;
+    self.usbManualButton.frame = CGRectMake(pad, y, iw, 44.0f); y += 56.0f;
     self.linkField.frame = CGRectMake(pad, y, iw, 40.0f); y += 48.0f;
 
     CGFloat bw = (iw - 10.0f) * 0.5f;
@@ -155,9 +175,9 @@
     y += 50.0f;
 
     self.spinner.center = CGPointMake(cw * 0.5f, y + 10.0f);
-    self.statusLabel.frame = CGRectMake(pad, y, iw, 56.0f);
+    self.statusLabel.frame = CGRectMake(pad, y, iw, 54.0f);
     if (self.cancelButton) {
-        self.cancelButton.frame = CGRectMake(pad, ch - 44.0f, iw, 34.0f);
+        self.cancelButton.frame = CGRectMake(pad, ch - 42.0f, iw, 34.0f);
     }
 
     if (self.scannerContainer) {
@@ -190,12 +210,105 @@
 
 - (void)onSubmitLink {
     [self.linkField resignFirstResponder];
-    PBPairLink *link = [PBPairLink pairLinkWithURLString:self.linkField.text];
+    NSString *raw = self.linkField.text ?: @"";
+
+    // 1. Offline pure-USB URI (phonebox-usb://... / phonebox://usb?...) or JSON — ZERO Wi-Fi needed!
+    NSString *usbErr = nil;
+    PBPairedComputer *usbPC = [PBPairedComputer usbComputerFromImportString:raw errorMessage:&usbErr];
+    if (usbPC) {
+        [self presentConfirmationForOfflineUSBComputer:usbPC];
+        return;
+    }
+    if (usbErr.length > 0) {
+        self.statusLabel.textColor = self.theme.errColor;
+        self.statusLabel.text = usbErr;
+        return;
+    }
+
+    // 2. Standard Wi-Fi pairing link (phonebox://pair?... or https://ersinkoc.github.io/phonebox/pair/#...)
+    PBPairLink *link = [PBPairLink pairLinkWithURLString:raw];
     if (!link) {
-        self.statusLabel.text = @"Ungültiger PhoneBox Pairing-Link. Bitte kompletten Link oder QR-Code verwenden.";
+        self.statusLabel.textColor = self.theme.warnColor;
+        self.statusLabel.text = @"Ungültiger Link. Unterstützt: phonebox-usb://..., phonebox://... oder JSON.";
         return;
     }
     [self presentConfirmationForPairLink:link];
+}
+
+- (void)onManualUSBPairing {
+    [self.linkField resignFirstResponder];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Ohne WLAN (per USB) koppeln"
+                                                                   message:@"Gib Name, Token (lan.token) und den 64-stelligen SHA-256 Fingerabdruck (lan-cert.pfx) deines PCs ein."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"PC-Name (z. B. Gaming-PC)";
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Token (aus config.json → lan.token)";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"SHA-256 Fingerabdruck (64 Hex-Zeichen)";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Abbrechen" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Per USB verbinden" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        PBPairingViewController *s = weakSelf;
+        UIAlertController *a = weakAlert;
+        if (!s || !a) return;
+        NSArray *fields = a.textFields;
+        NSString *name = fields.count > 0 ? [((UITextField *)fields[0]).text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+        NSString *token = fields.count > 1 ? [((UITextField *)fields[1]).text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+        NSString *fpRaw = fields.count > 2 ? ((UITextField *)fields[2]).text : @"";
+        NSString *fp = [PBPairLink cleanFingerprint:fpRaw];
+
+        if (token.length == 0) {
+            s.statusLabel.textColor = s.theme.errColor;
+            s.statusLabel.text = @"Bitte das Token aus config.json (lan.token) eingeben.";
+            return;
+        }
+        if (![PBPairLink isValidFingerprint:fp]) {
+            s.statusLabel.textColor = s.theme.errColor;
+            s.statusLabel.text = [NSString stringWithFormat:@"Fingerabdruck ungültig (%lu Zeichen — genau 64 Hex-Zeichen nötig).", (unsigned long)fp.length];
+            return;
+        }
+        if (name.length == 0) name = @"PC (USB)";
+        PBPairedComputer *pc = [[PBPairedComputer alloc] initWithName:name hosts:@[] port:8766 token:token fingerprint:fp];
+        s.statusLabel.textColor = s.theme.okColor;
+        s.statusLabel.text = @"Per USB gespeichert!";
+        [s.delegate pairingViewController:s didPairComputer:pc];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)presentConfirmationForOfflineUSBComputer:(PBPairedComputer *)computer {
+    if (!computer) return;
+    if (!self.isViewLoaded) {
+        self.pendingOfflineComputer = computer;
+        return;
+    }
+    NSString *msg = [NSString stringWithFormat:
+        @"Computer: %@\nPrüfcode: %@\n\nVerbindung erfolgt direkt per USB-Kabel (kein WLAN erforderlich).",
+        computer.name,
+        computer.checkCode];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Ohne WLAN (USB) koppeln?"
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Abbrechen" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Speichern & verbinden" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        PBPairingViewController *s = weakSelf;
+        if (!s) return;
+        s.statusLabel.textColor = s.theme.okColor;
+        s.statusLabel.text = @"Per USB gespeichert!";
+        [s.delegate pairingViewController:s didPairComputer:computer];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
@@ -230,6 +343,7 @@
     self.statusLabel.textColor = self.theme.mutedColor;
     [self.spinner startAnimating];
     self.scanButton.enabled = NO;
+    self.usbManualButton.enabled = NO;
     self.pairLinkButton.enabled = NO;
 
     __weak typeof(self) weakSelf = self;
@@ -238,6 +352,7 @@
         if (!strongSelf) return;
         [strongSelf.spinner stopAnimating];
         strongSelf.scanButton.enabled = YES;
+        strongSelf.usbManualButton.enabled = YES;
         strongSelf.pairLinkButton.enabled = YES;
 
         if (computer) {
@@ -369,6 +484,13 @@ didOutputMetadataObjects:(NSArray *)metadataObjects
     for (AVMetadataObject *obj in metadataObjects) {
         if ([obj isKindOfClass:[AVMetadataMachineReadableCodeObject class]]) {
             NSString *val = ((AVMetadataMachineReadableCodeObject *)obj).stringValue;
+            PBPairedComputer *usbPC = [PBPairedComputer usbComputerFromImportString:val errorMessage:nil];
+            if (usbPC) {
+                self.handlingScan = YES;
+                [self stopScanner];
+                [self presentConfirmationForOfflineUSBComputer:usbPC];
+                return;
+            }
             PBPairLink *link = [PBPairLink pairLinkWithURLString:val];
             if (link) {
                 self.handlingScan = YES;

@@ -18,4 +18,7 @@
 /// Pre-fills a deep-linked pairing URL (e.g. phonebox://pair?...) and shows confirmation immediately.
 - (void)presentConfirmationForPairLink:(PBPairLink *)link;
 
+/// Presents confirmation to save a pure-USB computer directly without any Wi-Fi network call.
+- (void)presentConfirmationForOfflineUSBComputer:(PBPairedComputer *)computer;
+
 @end

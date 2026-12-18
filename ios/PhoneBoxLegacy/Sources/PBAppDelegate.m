@@ -45,11 +45,26 @@
     }
 }
 
-// iOS 8.4 deep-link handler for phonebox://pair?...
+// iOS 8.4 deep-link handler for phonebox://pair?..., phonebox://usb?... and phonebox-usb://pair?...
 - (BOOL)application:(UIApplication *)application
             openURL:(NSURL *)url
   sourceApplication:(NSString *)sourceApplication
          annotation:(id)annotation {
+    PBPairedComputer *usbPC = [PBPairedComputer usbComputerFromImportString:url.absoluteString errorMessage:nil];
+    if (usbPC) {
+        if ([self.window.rootViewController isKindOfClass:[PBPairingViewController class]]) {
+            [(PBPairingViewController *)self.window.rootViewController presentConfirmationForOfflineUSBComputer:usbPC];
+        } else {
+            PBPairingViewController *vc = [[PBPairingViewController alloc] init];
+            vc.delegate = self;
+            vc.allowsCancel = YES;
+            [self.window.rootViewController presentViewController:vc animated:YES completion:^{
+                [vc presentConfirmationForOfflineUSBComputer:usbPC];
+            }];
+        }
+        return YES;
+    }
+
     PBPairLink *link = [PBPairLink pairLinkWithURL:url];
     if (!link) return NO;
 

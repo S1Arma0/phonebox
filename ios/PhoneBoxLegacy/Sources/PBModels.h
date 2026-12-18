@@ -14,6 +14,7 @@
 + (NSString *)checkCodeForFingerprint:(NSString *)fingerprint;
 + (BOOL)isLocalAddress:(NSString *)host;
 + (BOOL)isValidFingerprint:(NSString *)fingerprint;
++ (NSString *)cleanFingerprint:(NSString *)raw;
 + (BOOL)isValidPairingCode:(NSString *)code;
 
 @end
@@ -36,6 +37,9 @@
 
 - (NSDictionary *)toDictionary;
 + (instancetype)fromDictionary:(NSDictionary *)dict;
+
+/// Parses an offline USB pairing URI (phonebox-usb://pair?..., phonebox://usb?...) or raw JSON without Wi-Fi.
++ (instancetype)usbComputerFromImportString:(NSString *)raw errorMessage:(NSString **)errorOut;
 
 @end
 

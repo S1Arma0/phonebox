@@ -201,6 +201,17 @@ static NSDictionary *PBParseQueryPairs(NSString *raw) {
         || (octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127);
 }
 
++ (NSString *)cleanFingerprint:(NSString *)raw {
+    if (![raw isKindOfClass:[NSString class]]) return @"";
+    NSMutableString *out = [NSMutableString stringWithCapacity:64];
+    for (NSUInteger i = 0; i < raw.length; i++) {
+        unichar c = [raw characterAtIndex:i];
+        if (c == ' ' || c == ':' || c == '-' || c == '\t' || c == '\r' || c == '\n') continue;
+        [out appendFormat:@"%C", c];
+    }
+    return [out lowercaseString];
+}
+
 + (BOOL)isValidFingerprint:(NSString *)value {
     if (![value isKindOfClass:[NSString class]] || value.length != 64) return NO;
     for (NSUInteger i = 0; i < value.length; i++) {
@@ -346,7 +357,8 @@ static NSDictionary *PBParseQueryPairs(NSString *raw) {
 
 + (instancetype)fromDictionary:(NSDictionary *)dict {
     if (![dict isKindOfClass:[NSDictionary class]]) return nil;
-    NSString *name = PBString(dict[@"name"], @"Computer");
+    NSString *name = PBString(dict[@"name"], PBString(dict[@"pc"], @"PC (USB)"));
+    if (name.length == 0) name = @"PC (USB)";
     NSArray *rawHosts = PBArray(dict[@"hosts"]);
     NSMutableArray *hosts = [NSMutableArray array];
     for (id item in rawHosts) {
@@ -354,12 +366,86 @@ static NSDictionary *PBParseQueryPairs(NSString *raw) {
             [hosts addObject:item];
         }
     }
-    NSInteger port = PBInt(dict[@"port"], 0);
-    NSString *token = PBString(dict[@"token"], @"");
-    NSString *fp = PBString(dict[@"fingerprint"], @"");
-    if (hosts.count == 0 || port < 1 || port > 65535 || token.length == 0 || ![PBPairLink isValidFingerprint:fp]) {
+    NSInteger port = PBInt(dict[@"port"], 8766);
+    if (port == 0) port = 8766;
+    NSString *token = [PBString(dict[@"token"], PBString(dict[@"t"], @"")) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *fp = [PBPairLink cleanFingerprint:PBString(dict[@"fingerprint"], PBString(dict[@"fp"], @""))];
+    // hosts may be empty for pure-USB pairings (zero Wi-Fi required!)
+    if (port < 1 || port > 65535 || token.length == 0 || ![PBPairLink isValidFingerprint:fp]) {
         return nil;
     }
+    return [[PBPairedComputer alloc] initWithName:name hosts:hosts port:port token:token fingerprint:fp];
+}
+
++ (instancetype)usbComputerFromImportString:(NSString *)raw errorMessage:(NSString **)errorOut {
+    if (errorOut) *errorOut = nil;
+    if (![raw isKindOfClass:[NSString class]]) return nil;
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return nil;
+
+    // Format 1: JSON object or pairings.json array
+    if ([trimmed hasPrefix:@"{"] || [trimmed hasPrefix:@"["]) {
+        NSData *data = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSDictionary *dict = PBDict(parsed);
+        if (!dict && PBArray(parsed).count > 0) {
+            dict = PBDict(PBArray(parsed)[0]);
+        }
+        PBPairedComputer *pc = [PBPairedComputer fromDictionary:dict];
+        if (!pc && errorOut) {
+            *errorOut = @"JSON unvollständig: token und 64-stelliger SHA-256 fingerprint erforderlich.";
+        }
+        return pc;
+    }
+
+    // Format 2: phonebox-usb://pair?... or phonebox://usb?... or https://ersinkoc.github.io/phonebox/usb/#...
+    NSURL *url = [NSURL URLWithString:trimmed];
+    if (!url) return nil;
+    NSURLComponents *comp = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    if (!comp) return nil;
+    NSString *scheme = [comp.scheme lowercaseString] ?: @"";
+    NSString *host = [comp.host lowercaseString] ?: @"";
+
+    BOOL isUsbURI = [scheme isEqualToString:@"phonebox-usb"]
+                 || ([scheme isEqualToString:@"phonebox"] && [host isEqualToString:@"usb"])
+                 || ([scheme isEqualToString:@"https"] && [host isEqualToString:@"ersinkoc.github.io"] && [comp.path hasPrefix:@"/phonebox/usb"]);
+    if (!isUsbURI) return nil;
+
+    NSString *paramRaw = comp.percentEncodedQuery.length > 0 ? comp.percentEncodedQuery : comp.percentEncodedFragment;
+    NSDictionary *fields = PBParseQueryPairs(paramRaw);
+    if (!fields) {
+        if (errorOut) *errorOut = @"USB-Link enthält keine gültigen Parameter.";
+        return nil;
+    }
+
+    NSString *token = [(fields[@"token"] ?: fields[@"t"] ?: @"") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (token.length == 0) {
+        if (errorOut) *errorOut = @"Token fehlt im USB-Link (token=...).";
+        return nil;
+    }
+
+    NSString *fp = [PBPairLink cleanFingerprint:(fields[@"fp"] ?: fields[@"fingerprint"] ?: @"")];
+    if (![PBPairLink isValidFingerprint:fp]) {
+        if (errorOut) *errorOut = @"SHA-256 Fingerabdruck im USB-Link muss genau 64 Hex-Zeichen haben.";
+        return nil;
+    }
+
+    NSInteger port = fields[@"port"] ? [fields[@"port"] integerValue] : 8766;
+    if (port < 1 || port > 65535) port = 8766;
+
+    NSString *name = [PBPairLink cleanName:(fields[@"pc"] ?: fields[@"name"] ?: @"")];
+    if (name.length == 0) name = @"PC (USB)";
+
+    NSMutableArray *hosts = [NSMutableArray array];
+    NSString *hostsStr = fields[@"h"] ?: fields[@"hosts"] ?: @"";
+    for (NSString *entry in [hostsStr componentsSeparatedByString:@","]) {
+        NSString *h = [entry stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([PBPairLink isLocalAddress:h] && ![hosts containsObject:h]) {
+            [hosts addObject:h];
+            if (hosts.count >= 8) break;
+        }
+    }
+
     return [[PBPairedComputer alloc] initWithName:name hosts:hosts port:port token:token fingerprint:fp];
 }
 

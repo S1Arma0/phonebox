@@ -6,7 +6,8 @@
 @property (nonatomic, strong, readwrite) PBPairedComputer *computer;
 @property (nonatomic, strong) PBPinnedSession *pinnedSession;
 @property (nonatomic, strong, readwrite) PBUSBLink *usbLink;
-@property (nonatomic, assign, readwrite) BOOL isUsingUSB;
+@property (atomic, assign, readwrite) BOOL isUsingUSB;
+@property (atomic, copy, readwrite) NSString *lastErrorSummary;
 @end
 
 @implementation PBAgentClient
@@ -32,6 +33,10 @@
 
 - (void)stopUSB {
     [self.usbLink stop];
+}
+
+- (void)cancelNonUSBRequests {
+    [self.pinnedSession cancelNonLoopbackTasks];
 }
 
 - (void)invalidate {
@@ -171,6 +176,9 @@
         [list addObject:@{ @"host": @"127.0.0.1", @"port": @(PBUSBProxyPort), @"usb": @YES }];
     }
     for (NSString *host in self.computer.hosts) {
+        if (host.length == 0 || [host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"]) {
+            continue;
+        }
         [list addObject:@{ @"host": host, @"port": @(self.computer.port), @"usb": @NO }];
     }
     return list;
@@ -186,6 +194,23 @@
     [req setValue:store.deviceModel forHTTPHeaderField:@"X-PhoneBox-Model"];
 }
 
+- (NSString *)describeTransportError:(NSError *)error {
+    if (self.pinnedSession.sawCertificateMismatch) {
+        return @"TLS-Zertifikat passt nicht — bitte neu koppeln";
+    }
+    if (!error) return nil;
+    if (error.code == NSURLErrorNotConnectedToInternet || error.code == NSURLErrorNetworkConnectionLost) {
+        return @"Kein WLAN — warte auf USB-Kabel";
+    }
+    if (error.code == NSURLErrorTimedOut) {
+        return @"Zeitüberschreitung (PC nicht erreichbar)";
+    }
+    if (error.code == NSURLErrorCannotConnectToHost || error.code == NSURLErrorCannotFindHost) {
+        return @"PC-Agent nicht erreichbar";
+    }
+    return @"Keine Verbindung zum PC";
+}
+
 - (void)sendMethod:(NSString *)method
       pathAndQuery:(NSString *)pathAndQuery
               body:(NSData *)body
@@ -197,8 +222,16 @@
         return;
     }
 
-    [self tryEndpoints:[self candidateEndpoints]
+    NSArray *eps = [self candidateEndpoints];
+    if (eps.count == 0) {
+        self.lastErrorSummary = @"Nur USB — warte auf USB-Kabel";
+        if (completion) completion(0, nil, nil, nil);
+        return;
+    }
+
+    [self tryEndpoints:eps
                  index:0
+              triedUSB:NO
                 method:upper
           pathAndQuery:pathAndQuery
                   body:body
@@ -209,13 +242,28 @@
 
 - (void)tryEndpoints:(NSArray *)endpoints
                index:(NSUInteger)idx
+            triedUSB:(BOOL)triedUSB
               method:(NSString *)upper
         pathAndQuery:(NSString *)pathAndQuery
                 body:(NSData *)body
          contentType:(NSString *)contentType
            lastError:(NSError *)lastErr
           completion:(PBDataCompletion)completion {
+    // If USB came online while an earlier Wi-Fi probe failed, immediately pivot to USB!
+    if (!triedUSB && self.usbLink.isConnected && (idx >= endpoints.count || ![endpoints[idx][@"usb"] boolValue])) {
+        NSMutableArray *usbFirst = [NSMutableArray arrayWithObject:@{ @"host": @"127.0.0.1", @"port": @(PBUSBProxyPort), @"usb": @YES }];
+        if (idx < endpoints.count) {
+            [usbFirst addObjectsFromArray:[endpoints subarrayWithRange:NSMakeRange(idx, endpoints.count - idx)]];
+        }
+        endpoints = usbFirst;
+        idx = 0;
+    }
+
     if (idx >= endpoints.count) {
+        BOOL intentionalCancel = (lastErr.code == NSURLErrorCancelled && !self.pinnedSession.sawCertificateMismatch);
+        if (!intentionalCancel) {
+            self.lastErrorSummary = [self describeTransportError:lastErr];
+        }
         if (completion) completion(0, nil, nil, lastErr);
         return;
     }
@@ -228,13 +276,18 @@
     NSString *urlStr = [NSString stringWithFormat:@"https://%@:%ld%@", host, (long)port, pathAndQuery];
     NSURL *url = [NSURL URLWithString:urlStr];
     if (!url) {
-        [self tryEndpoints:endpoints index:idx + 1 method:upper pathAndQuery:pathAndQuery body:body contentType:contentType lastError:lastErr completion:completion];
+        [self tryEndpoints:endpoints index:idx + 1 triedUSB:(triedUSB || viaUSB) method:upper pathAndQuery:pathAndQuery body:body contentType:contentType lastError:lastErr completion:completion];
         return;
     }
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = upper;
-    req.timeoutInterval = [upper isEqualToString:@"POST"] ? 25.0 : 8.0;
+    // Fast fail on unreachable/cross-router Wi-Fi IPs so pure USB is never blocked for 8-24 seconds
+    if (viaUSB) {
+        req.timeoutInterval = [upper isEqualToString:@"POST"] ? 25.0 : 8.0;
+    } else {
+        req.timeoutInterval = [upper isEqualToString:@"POST"] ? 10.0 : 2.5;
+    }
     [self applyHeadersToRequest:req];
     if (contentType) [req setValue:contentType forHTTPHeaderField:@"Content-Type"];
     if (body) req.HTTPBody = body;
@@ -249,6 +302,12 @@
 
         if (!error && response) {
             strongSelf.isUsingUSB = viaUSB;
+            [strongSelf.pinnedSession resetMismatch];
+            if (response.statusCode == 401 || response.statusCode == 403) {
+                strongSelf.lastErrorSummary = @"Token abgelehnt (401/403) — neu koppeln";
+            } else if (response.statusCode >= 200 && response.statusCode < 300) {
+                strongSelf.lastErrorSummary = nil;
+            }
             if (completion) {
                 completion(response.statusCode, response.allHeaderFields[@"Content-Type"], data, nil);
             }
@@ -259,6 +318,10 @@
         if ([upper isEqualToString:@"POST"]) {
             BOOL canRetry = (error.code == NSURLErrorCannotConnectToHost || error.code == NSURLErrorCannotFindHost);
             if (!canRetry) {
+                BOOL intentionalCancel = (error.code == NSURLErrorCancelled && !strongSelf.pinnedSession.sawCertificateMismatch);
+                if (!intentionalCancel) {
+                    strongSelf.lastErrorSummary = [strongSelf describeTransportError:error];
+                }
                 if (completion) completion(0, nil, nil, error);
                 return;
             }
@@ -266,6 +329,7 @@
 
         [strongSelf tryEndpoints:endpoints
                            index:idx + 1
+                        triedUSB:(triedUSB || viaUSB)
                           method:upper
                     pathAndQuery:pathAndQuery
                             body:body

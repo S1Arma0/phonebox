@@ -12,6 +12,7 @@ typedef void (^PBPinnedDataCompletion)(NSHTTPURLResponse *response, NSData *data
 - (void)resetMismatch;
 - (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request
                                    completion:(PBPinnedDataCompletion)completion;
+- (void)cancelNonLoopbackTasks;
 - (void)invalidate;
 
 + (NSString *)sha256HexOfData:(NSData *)data;

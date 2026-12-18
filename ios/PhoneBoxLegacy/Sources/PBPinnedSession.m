@@ -64,6 +64,17 @@
     return task;
 }
 
+- (void)cancelNonLoopbackTasks {
+    [self.session getTasksWithCompletionHandler:^(NSArray *dataTasks, NSArray *uploadTasks, NSArray *downloadTasks) {
+        for (NSURLSessionTask *task in dataTasks) {
+            NSString *host = task.originalRequest.URL.host;
+            if (![host isEqualToString:@"127.0.0.1"] && ![host isEqualToString:@"localhost"]) {
+                [task cancel];
+            }
+        }
+    }];
+}
+
 - (void)invalidate {
     [self.session invalidateAndCancel];
 }

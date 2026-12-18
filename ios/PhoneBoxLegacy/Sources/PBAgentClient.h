@@ -11,11 +11,13 @@ typedef void (^PBDataCompletion)(NSInteger statusCode, NSString *contentType, NS
 
 @property (nonatomic, strong, readonly) PBPairedComputer *computer;
 @property (nonatomic, strong, readonly) PBUSBLink *usbLink;
-@property (nonatomic, assign, readonly) BOOL isUsingUSB;
+@property (atomic, assign, readonly) BOOL isUsingUSB;
+@property (atomic, copy, readonly) NSString *lastErrorSummary;
 
 - (instancetype)initWithComputer:(PBPairedComputer *)computer;
 - (void)startUSB;
 - (void)stopUSB;
+- (void)cancelNonUSBRequests;
 - (void)invalidate;
 
 /// One-time QR/link pairing claim (POST /api/pair/claim) with leaf SHA-256 certificate pinning.
